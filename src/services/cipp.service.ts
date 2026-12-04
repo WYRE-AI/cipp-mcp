@@ -1533,7 +1533,19 @@ export class CippService {
       );
     }
 
-    const text = await response.text();
+    let text: string;
+    try {
+      text = await response.text();
+    } catch (err) {
+      // The connection can drop after the headers arrive, so the server may
+      // already have acted on the request. Surface it as a network error.
+      const message = err instanceof Error ? err.message : String(err);
+      this.logger.error('CIPP API network error reading response body', { method, url: url.toString(), error: message });
+      throw new McpError(
+        ErrorCode.InternalError,
+        `Network error communicating with CIPP API (${method} ${url.toString()}): ${message}`
+      );
+    }
     if (text.trim() === '') {
       // Some CIPP endpoints legitimately return HTTP 200 with an empty body.
       // Treat that as "no content" rather than crashing on a JSON parse error.
@@ -2507,7 +2519,7 @@ export class CippService {
     if (!acknowledged) {
       throw new McpError(
         ErrorCode.InternalError,
-        `CIPP reported HTTP 200 but did not confirm that any member was ${pastTense}: ${text} ` +
+        `CIPP reported HTTP 200 with ${results.length} result(s) but did not confirm that any member was ${pastTense}. ` +
           'Check the membership with cipp_list_group_members before retrying.'
       );
     }
