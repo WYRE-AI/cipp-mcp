@@ -2249,6 +2249,9 @@ export class CippService {
    * one.
    */
   private async resolveGroupId(tenantFilter: string, group: string): Promise<string> {
+    if (!nonEmpty(group)) {
+      throw new McpError(ErrorCode.InvalidParams, 'groupId is required: an object id, or an exact display name, mail address or mail nickname.');
+    }
     const wanted = group.trim();
     if (GUID_RE.test(wanted)) return wanted;
 
@@ -2531,7 +2534,7 @@ export class CippService {
     if (err.status === 404) {
       return new McpError(
         ErrorCode.InternalError,
-        `This CIPP host has no ExecGroupMembers endpoint, so it cannot ${verb} "${name}" (the endpoint ships in CIPP 10.9.0 and later). ` +
+        `CIPP returned HTTP 404: this host has no ExecGroupMembers endpoint, so it cannot ${verb} "${name}" (the endpoint ships in CIPP 10.9.0 and later). ` +
           'Upgrade CIPP, then retry. Nothing was changed.'
       );
     }
@@ -2550,7 +2553,7 @@ export class CippService {
     }
     return new McpError(
       ErrorCode.InternalError,
-      `CIPP could not ${verb} "${name}" [${group.groupType}]: ${detail || `HTTP ${err.status}`}. ` +
+      `CIPP could not ${verb} "${name}" [${group.groupType}] (HTTP ${err.status}): ${detail || 'no response body'}. ` +
         (err.status === 500
           ? 'CIPP answers 500 only when no member was changed.'
           : 'The outcome is unknown: check cipp_list_group_members before retrying.')
