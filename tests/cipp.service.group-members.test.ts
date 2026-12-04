@@ -63,7 +63,7 @@ interface Mocks {
 }
 
 function mockCipp(m: Mocks): FetchMock {
-  const fetchMock = jest.fn<Promise<Response>, [string, RequestInit]>((url) => {
+  const fetchMock = jest.fn<Promise<Response>, [string, RequestInit]>((url, init) => {
     if (url.includes('/api/ListGroups')) {
       const hasGroup = new URL(url).searchParams.has('groupID');
       if (hasGroup) {
@@ -74,7 +74,11 @@ function mockCipp(m: Mocks): FetchMock {
       return Promise.resolve(jsonResponse(m.list ?? []));
     }
     if (url.includes('/api/ExecGroupMembers')) {
-      return Promise.resolve(m.exec ? m.exec() : jsonResponse({ Results: 'Successfully added x to group Finance.' }));
+      if (m.exec) return Promise.resolve(m.exec());
+      const adding = (JSON.parse(init.body as string) as { action: string }).action === 'addMember';
+      return Promise.resolve(
+        jsonResponse({ Results: adding ? 'Successfully added x to group Finance.' : 'Successfully removed x from group Finance.' })
+      );
     }
     throw new Error(`unexpected fetch: ${url}`);
   });
@@ -223,6 +227,13 @@ describe('cipp_list_group_members', () => {
     expect(fetchMock.mock.calls.some(([u]) => u.includes('groupID'))).toBe(false);
   });
 
+  it('rejects a missing or non-string groupId with InvalidParams, not a TypeError', async () => {
+    const fetchMock = mockCipp({ group: KINDS.m365 });
+    await expect(service().listGroupMembers(TENANT, undefined as unknown as string)).rejects.toThrow(/groupId is required/);
+    await expect(service().listGroupMembers(TENANT, 42 as unknown as string)).rejects.toThrow(/groupId is required/);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it('rejects allTenants and a blank tenant without calling CIPP', async () => {
     const fetchMock = mockCipp({ group: KINDS.m365 });
     await expect(service().listGroupMembers('allTenants', GROUP_ID)).rejects.toBeInstanceOf(McpError);
@@ -302,13 +313,62 @@ describe.each([
     });
 
     await expect(run(service(), TENANT, GROUP_ID, ['ghost@contoso.com'])).rejects.toThrow(
-      /directory object not found.*500 only when no member was changed/s
+      /HTTP 500.*directory object not found.*500 only when no member was changed/s
     );
   });
 
   it('does not treat HTTP 200 carrying only a failure as success', async () => {
     mockCipp({ group: KINDS.security, exec: () => jsonResponse({ Results: `Failed to ${action} Amy (boom)` }) });
-    await expect(run(service(), TENANT, GROUP_ID, ['amy@contoso.com'])).rejects.toThrow(/no member was/);
+    await expect(run(service(), TENANT, GROUP_ID, ['amy@contoso.com'])).rejects.toThrow(/did not confirm that any member was/);
+  });
+
+  it('does not treat a reply with no acknowledgment sentence as success', async () => {
+    mockCipp({ group: KINDS.security, exec: () => jsonResponse({ Results: 'OK' }) });
+    await expect(run(service(), TENANT, GROUP_ID, ['amy@contoso.com'])).rejects.toThrow(/did not confirm/);
+  });
+
+  it('does not accept the other action\'s acknowledgment', async () => {
+    const wrong = action === 'add' ? 'removed' : 'added';
+    mockCipp({ group: KINDS.security, exec: () => jsonResponse({ Results: `Successfully ${wrong} Amy ${action === 'add' ? 'from' : 'to'} group Finance.` }) });
+    await expect(run(service(), TENANT, GROUP_ID, ['amy@contoso.com'])).rejects.toThrow(/did not confirm/);
+  });
+
+  it('downgrades to partial when failure wording follows the acknowledgment outside CIPP\'s documented sentence', async () => {
+    mockCipp({
+      group: KINDS.distribution,
+      exec: () => jsonResponse({ Results: `Successfully ${past} Amy ${prep} group Finance. Error: Bob could not be resolved.` }),
+    });
+
+    const out = await run(service(), TENANT, GROUP_ID, ['amy@contoso.com', 'bob@contoso.com']);
+
+    expect(out.status).toBe('partial');
+    expect(out.failures).toEqual(['Error: Bob could not be resolved.']);
+    expect(out.message).toMatch(/Do NOT report full success/);
+  });
+
+  it('does not mistake a member whose name contains "fail" for a failure', async () => {
+    mockCipp({
+      group: KINDS.security,
+      exec: () => jsonResponse({ Results: `Successfully ${past} Failover Admin, Error Handler ${prep} group Finance.` }),
+    });
+
+    const out = await run(service(), TENANT, GROUP_ID, ['failover@contoso.com']);
+
+    expect(out.status).toBe('completed');
+    expect(out.failures).toEqual([]);
+  });
+
+  it('says the outcome is unknown when the connection drops mid-write', async () => {
+    const fetchMock = mockCipp({ group: KINDS.security });
+    const real = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation((url, init) => {
+      if (url.includes('/api/ExecGroupMembers')) return Promise.reject(new Error('socket hang up'));
+      return real(url, init);
+    });
+
+    await expect(run(service(), TENANT, GROUP_ID, ['amy@contoso.com'])).rejects.toThrow(
+      /socket hang up.*outcome.*is unknown.*in full, in part, or not at all.*cipp_list_group_members/s
+    );
   });
 
   it('does not treat an empty HTTP 200 as success', async () => {
@@ -318,7 +378,7 @@ describe.each([
 
   it('says what to do when the CIPP host predates ExecGroupMembers', async () => {
     mockCipp({ group: KINDS.security, exec: () => errorResponse(404, '') });
-    await expect(run(service(), TENANT, GROUP_ID, ['amy@contoso.com'])).rejects.toThrow(/no ExecGroupMembers endpoint.*10\.9\.0/s);
+    await expect(run(service(), TENANT, GROUP_ID, ['amy@contoso.com'])).rejects.toThrow(/HTTP 404.*no ExecGroupMembers endpoint.*10\.9\.0/s);
   });
 
   it('names the CIPP role when the API client lacks write access', async () => {
@@ -328,7 +388,7 @@ describe.each([
 
   it('reports an unknown outcome on a gateway error rather than claiming nothing changed', async () => {
     mockCipp({ group: KINDS.security, exec: () => errorResponse(504, 'timeout') });
-    await expect(run(service(), TENANT, GROUP_ID, ['amy@contoso.com'])).rejects.toThrow(/outcome is unknown/);
+    await expect(run(service(), TENANT, GROUP_ID, ['amy@contoso.com'])).rejects.toThrow(/HTTP 504.*outcome is unknown/s);
   });
 
   it('refuses a dynamic-membership group without writing', async () => {
@@ -388,7 +448,6 @@ describe('group membership tool registration', () => {
     const fetchMock = mockCipp({
       group: KINDS.distribution,
       members: [USER('u1', 'amy@contoso.com', 'Amy')],
-      exec: () => jsonResponse({ Results: 'Successfully added Amy to group Finance.' }),
     });
     const handler = new CippToolHandler(service(), logger);
 

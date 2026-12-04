@@ -2488,18 +2488,8 @@ export class CippService {
     // Upstream throws when *every* member failed (HTTP 500, handled above) and
     // answers HTTP 200 with a combined sentence when at least one succeeded:
     // "Successfully added A to group G. Failed to add B (reason)."
-    const { results, failures } = interpretResults(response?.Results);
-    const text = results.join(' ');
-    const failedPart = /Failed to (?:add|remove) (.*)$/s.exec(text);
-    const failureDetails = failedPart ? failedPart[1].replace(/\.\s*$/, '').split(/;\s+/).filter(Boolean) : [];
-    const succeeded = /Successfully (?:added|removed)/i.test(text);
-
-    if (!succeeded && failures.length > 0) {
-      throw new McpError(
-        ErrorCode.InternalError,
-        `CIPP reported HTTP 200 but no member was ${action === 'add' ? 'added' : 'removed'}: ${text}`
-      );
-    }
+    const { results } = interpretResults(response?.Results);
+    const pastTense = action === 'add' ? 'added' : 'removed';
     if (results.length === 0) {
       throw new McpError(
         ErrorCode.InternalError,
@@ -2507,8 +2497,28 @@ export class CippService {
           'Check the membership with cipp_list_group_members before assuming it changed.'
       );
     }
+    const text = results.join(' ');
+    const failedPart = /Failed to (?:add|remove) (.*)$/s.exec(text);
+    const failureDetails = failedPart ? failedPart[1].replace(/\.\s*$/, '').split(/;\s+/).filter(Boolean) : [];
+    const acknowledged = new RegExp(`Successfully ${pastTense} .+? (?:to|from) group `, 'is').test(text);
 
-    const partial = failureDetails.length > 0;
+    // `completed` needs CIPP's own acknowledgment sentence. A reply without
+    // one is never reported as a change, whatever else it says.
+    if (!acknowledged) {
+      throw new McpError(
+        ErrorCode.InternalError,
+        `CIPP reported HTTP 200 but did not confirm that any member was ${pastTense}: ${text} ` +
+          'Check the membership with cipp_list_group_members before retrying.'
+      );
+    }
+
+    // Anything left after the acknowledgment sentence that still reads as a
+    // failure (wording outside CIPP's documented "Failed to ..." sentence)
+    // downgrades the result: `partial` makes the caller verify, `completed`
+    // would let it report a grant or revocation that did not fully happen.
+    const afterAck = text.replace(new RegExp(`Successfully ${pastTense} .+? (?:to|from) group .*?\\.(?:\\s|$)`, 'is'), '');
+    const unrecognisedFailure = failureDetails.length === 0 && CIPP_FAILURE_RE.test(afterAck);
+    const partial = failureDetails.length > 0 || unrecognisedFailure;
     return {
       tenantFilter,
       action,
@@ -2516,9 +2526,9 @@ export class CippService {
       requested,
       status: partial ? 'partial' : 'completed',
       results,
-      failures: failureDetails,
+      failures: failureDetails.length > 0 ? failureDetails : unrecognisedFailure ? [afterAck.trim()] : [],
       message: partial
-        ? `Only some members were ${action === 'add' ? 'added' : 'removed'}. Do NOT report full success: ${text}`
+        ? `Only some members were ${pastTense}, or CIPP's reply carried unexpected failure wording. Do NOT report full success; verify with cipp_list_group_members: ${text}`
         : `${text}${summary.exchangeBacked ? ' (Exchange Online group: it can take a few minutes to show everywhere.)' : ''}`,
     };
   }
@@ -2529,8 +2539,21 @@ export class CippService {
     group: GroupSummary,
     verb: string
   ): unknown {
-    if (!(err instanceof CippHttpError)) return err;
     const name = group.displayName ?? group.id;
+    if (!(err instanceof CippHttpError)) {
+      // A dropped connection or timeout can happen after CIPP received the
+      // write, so the request may have applied, partly applied, or not at all.
+      // CIPP gives no receipt to reconcile against: the caller must read the
+      // membership back before deciding whether to retry.
+      if (err instanceof McpError && /Network error/i.test(err.message)) {
+        return new McpError(
+          ErrorCode.InternalError,
+          `${err.message} The outcome of the request to ${verb} "${name}" is unknown: it may have applied in full, in part, or not at all. ` +
+            'Check cipp_list_group_members before retrying.'
+        );
+      }
+      return err;
+    }
     if (err.status === 404) {
       return new McpError(
         ErrorCode.InternalError,
