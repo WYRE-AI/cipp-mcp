@@ -1537,13 +1537,13 @@ export class CippService {
     try {
       text = await response.text();
     } catch (err) {
-      // The connection can drop after the headers arrive, so the server may
-      // already have acted on the request. Surface it as a network error.
+      // The connection can drop after the status line, with the request already
+      // applied upstream. Same class and prefix as a failed send.
       const message = err instanceof Error ? err.message : String(err);
       this.logger.error('CIPP API network error reading response body', { method, url: url.toString(), error: message });
       throw new McpError(
         ErrorCode.InternalError,
-        `Network error communicating with CIPP API (${method} ${url.toString()}): ${message}`
+        `Network error communicating with CIPP API (${method} ${url.toString()}): connection failed while reading the response: ${message}`
       );
     }
     if (text.trim() === '') {
@@ -2339,9 +2339,20 @@ export class CippService {
           'Check the id with cipp_list_groups.'
       );
     }
-    const members = Array.isArray(body?.members)
-      ? (body!.members as Record<string, unknown>[]).filter((m) => m && typeof m === 'object')
-      : [];
+    // A real group always comes back with a members array (possibly empty). A
+    // missing one means the members read did not return, which must not be
+    // reported as "no members": that would pass an unverified revocation off as
+    // a confirmed one. A lone object is how PowerShell may serialise one row.
+    const rawMembers = body?.members;
+    if (withMembers && (rawMembers === undefined || rawMembers === null || typeof rawMembers !== 'object')) {
+      throw new McpError(
+        ErrorCode.InternalError,
+        `CIPP returned group ${groupId} without a usable member list, so its membership could not be read. ` +
+          'An empty list would be misleading; retry, and check the group in the Microsoft 365 or Exchange admin centre if it persists.'
+      );
+    }
+    const memberList = Array.isArray(rawMembers) ? rawMembers : rawMembers ? [rawMembers] : [];
+    const members = (memberList as Record<string, unknown>[]).filter((m) => m && typeof m === 'object');
     return { group: info, members };
   }
 
@@ -2519,7 +2530,7 @@ export class CippService {
     if (!acknowledged) {
       throw new McpError(
         ErrorCode.InternalError,
-        `CIPP reported HTTP 200 with ${results.length} result(s) but did not confirm that any member was ${pastTense}. ` +
+        `CIPP reported HTTP 200 but did not confirm that any member was ${pastTense} (${results.length} result ${results.length === 1 ? 'entry' : 'entries'} without CIPP's "Successfully ${pastTense} ..." sentence; see the CIPP logs for the text). ` +
           'Check the membership with cipp_list_group_members before retrying.'
       );
     }

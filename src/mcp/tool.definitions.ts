@@ -656,7 +656,7 @@ export const TOOL_DEFINITIONS: McpToolDefinition[] = [
     name: 'cipp_add_group_member',
     description:
       '⚠ HIGH-IMPACT. Adds one or more users to a group, which can grant access (shared mailboxes, SharePoint and Teams sites, ' +
-      'Conditional Access and licensing groups) or change who receives mail. Reversible with cipp_remove_group_member. ' +
+      'Conditional Access and licensing groups) or change who receives mail. To undo, remove only the users this call actually added (see the status and failures in the result; someone who was already a member would lose access if removed). ' +
       'Works for Microsoft 365 groups, security groups, distribution lists and mail-enabled security groups: CIPP picks the path itself ' +
       '(Graph for Microsoft 365 and security groups, Exchange Online for distribution lists and mail-enabled security groups, which Graph cannot change). ' +
       'Members are given as UPN, mail address or object id. Dynamic-membership groups are refused. ' +
@@ -688,7 +688,7 @@ export const TOOL_DEFINITIONS: McpToolDefinition[] = [
     name: 'cipp_remove_group_member',
     description:
       '⚠ HIGH-IMPACT. Removes one or more users from a group, which can revoke access (shared mailboxes, SharePoint and Teams sites, ' +
-      'Conditional Access and licensing groups) or stop mail delivery to them. Reversible with cipp_add_group_member. ' +
+      'Conditional Access and licensing groups) or stop mail delivery to them. To undo, add back only the users this call actually removed (see the status and failures in the result). ' +
       'Works for Microsoft 365 groups, security groups, distribution lists and mail-enabled security groups: CIPP picks the path itself ' +
       '(Graph for Microsoft 365 and security groups, Exchange Online for distribution lists and mail-enabled security groups). ' +
       'Members are given as UPN, mail address or object id. Dynamic-membership groups are refused. ' +

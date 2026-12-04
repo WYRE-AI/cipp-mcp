@@ -306,6 +306,11 @@ type.
   returns the reason as an error. Adding a current member or removing a
   non-member is a failure in CIPP, not a no-op.
 - **Dynamic-membership groups are refused** before any write.
+- **A members read that does not come back is an error, not an empty list.**
+  If CIPP returns the group without a member list, the tool refuses rather than
+  report no members. (CIPP does not report a failed members sub-request on its
+  own, so an unusual permission failure there can still look empty: confirm a
+  surprising "no members" in the admin centre before acting on it.)
 - **`list_group_members` reads at most 999 members** (CIPP does not page) and
   warns when a result is that large.
 - **Needs CIPP 10.9.0 or later** for add and remove (the `ExecGroupMembers`

@@ -141,6 +141,31 @@ describe('cipp_list_group_members', () => {
     expect(out.members).toEqual([]);
   });
 
+  it.each([
+    ['absent', undefined],
+    ['null', null],
+    ['a string', 'oops'],
+  ])('refuses a group whose member list is %s instead of reporting it as empty', async (_label, members) => {
+    const fetchMock = jest.fn<Promise<Response>, [string, RequestInit]>(() =>
+      Promise.resolve(jsonResponse({ groupInfo: KINDS.security, members }))
+    );
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    await expect(service().listGroupMembers(TENANT, GROUP_ID)).rejects.toThrow(/without a usable member list/);
+  });
+
+  it('accepts a lone member object as a one-member list', async () => {
+    const fetchMock = jest.fn<Promise<Response>, [string, RequestInit]>(() =>
+      Promise.resolve(jsonResponse({ groupInfo: KINDS.security, members: USER('u1', 'amy@contoso.com', 'Amy') }))
+    );
+    global.fetch = fetchMock as unknown as typeof fetch;
+
+    const out = await service().listGroupMembers(TENANT, GROUP_ID);
+
+    expect(out.memberCount).toBe(1);
+    expect(out.members[0].userPrincipalName).toBe('amy@contoso.com');
+  });
+
   it('refuses a missing group instead of reporting it as empty', async () => {
     // Upstream answers HTTP 200 with Graph's error object as groupInfo.
     mockCipp({ group: { error: { code: 'Request_ResourceNotFound', message: "Resource '" + GROUP_ID + "' does not exist" } }, members: [] });
@@ -358,6 +383,32 @@ describe.each([
     expect(out.failures).toEqual([]);
   });
 
+  it('says the outcome is unknown when the connection drops while reading the write response', async () => {
+    const fetchMock = mockCipp({ group: KINDS.security });
+    const real = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation((url, init) => {
+      if (url.includes('/api/ExecGroupMembers')) {
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          text: () => Promise.reject(new Error('aborted')),
+        } as unknown as Response);
+      }
+      return real(url, init);
+    });
+
+    await expect(run(service(), TENANT, GROUP_ID, ['amy@contoso.com'])).rejects.toThrow(
+      /Network error.*reading the response: aborted.*is unknown.*cipp_list_group_members/s
+    );
+  });
+
+  it('does not echo vendor text or member names in the unacknowledged-reply error', async () => {
+    mockCipp({ group: KINDS.security, exec: () => jsonResponse({ Results: 'secret-user@contoso.com ok' }) });
+    const err = await run(service(), TENANT, GROUP_ID, ['secret-user@contoso.com']).catch((e: Error) => e);
+    expect((err as Error).message).toMatch(/1 result entry/);
+    expect((err as Error).message).not.toMatch(/secret-user/);
+  });
+
   it('says the outcome is unknown when the connection drops mid-write', async () => {
     const fetchMock = mockCipp({ group: KINDS.security });
     const real = fetchMock.getMockImplementation()!;
@@ -369,32 +420,6 @@ describe.each([
     await expect(run(service(), TENANT, GROUP_ID, ['amy@contoso.com'])).rejects.toThrow(
       /socket hang up.*outcome.*is unknown.*in full, in part, or not at all.*cipp_list_group_members/s
     );
-  });
-
-  it('says the outcome is unknown when the connection drops while reading the reply', async () => {
-    const fetchMock = mockCipp({ group: KINDS.security });
-    const real = fetchMock.getMockImplementation()!;
-    fetchMock.mockImplementation((url, init) => {
-      if (url.includes('/api/ExecGroupMembers')) {
-        return Promise.resolve({
-          ok: true,
-          status: 200,
-          text: () => Promise.reject(new TypeError('terminated')),
-        } as unknown as Response);
-      }
-      return real(url, init);
-    });
-
-    await expect(run(service(), TENANT, GROUP_ID, ['amy@contoso.com'])).rejects.toThrow(
-      /terminated.*outcome.*is unknown.*in full, in part, or not at all.*cipp_list_group_members/s
-    );
-  });
-
-  it('does not echo member identifiers when CIPP does not acknowledge the change', async () => {
-    mockCipp({ group: KINDS.security, exec: () => jsonResponse({ Results: `Failed to ${action} amy@contoso.com (boom)` }) });
-    const err = (await run(service(), TENANT, GROUP_ID, ['amy@contoso.com']).catch((e: unknown) => e)) as Error;
-    expect(err.message).toMatch(/1 result\(s\) but did not confirm.*cipp_list_group_members/s);
-    expect(err.message).not.toContain('amy@contoso.com');
   });
 
   it('does not treat an empty HTTP 200 as success', async () => {
