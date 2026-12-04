@@ -4,7 +4,7 @@ MCP (Model Context Protocol) server for [CIPP](https://github.com/CyberDrain/CIP
 
 ## Features
 
-- **51 tools** across 13 categories
+- **54 tools** across 13 categories
 - Tenant, user, group, and mailbox management
 - Mailbox and online-archive size reporting, per tenant or per user
 - Per-user Entra ID sign-in logs (status, location, Conditional Access, MFA)
@@ -153,7 +153,7 @@ Add to your `claude_desktop_config.json`:
 |---|---|
 | Tenants | list_tenants, get_tenant_details |
 | Users | list_users, create_user, edit_user, disable_user, reset_password, reset_mfa, revoke_sessions, offboard_user, bec_check, list_mfa_users, list_user_devices, list_user_groups, list_user_signin_logs |
-| Groups | list_groups, create_group |
+| Groups | list_groups, create_group, list_group_members, add_group_member, remove_group_member |
 | Mailboxes | list_mailboxes, list_mailbox_permissions, list_trusted_blocked_senders, list_mailbox_usage, get_mailbox_usage, set_out_of_office, set_email_forwarding |
 | Security | list_conditional_access_policies, list_named_locations, get_secure_score, list_secure_score_controls |
 | Applications | list_enterprise_apps |
@@ -282,6 +282,42 @@ active users per product, the default), `Trend` (per-date counts) or
   returns no rows, or an `Adoption` report whose counts are all null, and the
   tool says so. CIPP falls back between `D28` and `D30` itself. `UserDetail`
   returns at most `limit` rows (default 100, maximum 1000).
+
+### Group membership
+
+`list_group_members`, `add_group_member` and `remove_group_member` work for all
+four group types: Microsoft 365 groups, security groups, distribution lists and
+mail-enabled security groups. Graph can read the members of every type but can
+only *write* Microsoft 365 and plain security groups; CIPP's `ExecGroupMembers`
+looks the group up and sends distribution lists and mail-enabled security
+groups through Exchange Online (`Add-` / `Remove-DistributionGroupMember`),
+so the tools never need to be told the type. Every result reports the group's
+type.
+
+- **Address the group by object id** (from `list_groups`) **or by an exact
+  display name, mail address or mail nickname.** A name matching several
+  groups is refused with the candidates listed; one is never guessed.
+- **Members are UPNs, mail addresses or object ids**, up to 50 per call.
+- **A missing group is an error, not an empty list.** CIPP answers HTTP 200
+  with Graph's error object for an id that does not exist, which reads like an
+  empty group; the tools check for it.
+- **A partial result is reported as `partial`**, with the failed members and
+  CIPP's reason. When every member fails CIPP answers HTTP 500 and the tool
+  returns the reason as an error. Adding a current member or removing a
+  non-member is a failure in CIPP, not a no-op.
+- **Dynamic-membership groups are refused** before any write.
+- **A members read that does not come back is an error, not an empty list.**
+  If CIPP returns the group without a member list, the tool refuses rather than
+  report no members. (CIPP does not report a failed members sub-request on its
+  own, so an unusual permission failure there can still look empty: confirm a
+  surprising "no members" in the admin centre before acting on it.)
+- **`list_group_members` reads at most 999 members** (CIPP does not page) and
+  warns when a result is that large.
+- **Needs CIPP 10.9.0 or later** for add and remove (the `ExecGroupMembers`
+  endpoint) and the `Identity.Group.ReadWrite` role on the CIPP API client;
+  listing needs only `Identity.Group.Read`. An older CIPP gets a clear error and
+  nothing is changed.
+- Exchange-backed groups can take a few minutes to show a change everywhere.
 
 ### CIPP version compatibility
 

@@ -46,6 +46,22 @@ const USER_ID_PROP = {
     "The target user's Azure AD object ID or User Principal Name (UPN, e.g. alice@contoso.com).",
 };
 
+const GROUP_ID_PROP = {
+  type: 'string',
+  description:
+    "The group's object ID (a GUID, from cipp_list_groups), or its exact display name, mail address or mail nickname. " +
+    'A name that matches more than one group is refused.',
+};
+
+const GROUP_MEMBERS_PROP = {
+  type: 'array',
+  items: { type: 'string', minLength: 1 },
+  minItems: 1,
+  maxItems: 50,
+  description:
+    'Users to change, each as a User Principal Name, mail address or Entra object ID (up to 50 per call).',
+};
+
 // ---------------------------------------------------------------------------
 // Tool Definitions
 // ---------------------------------------------------------------------------
@@ -604,6 +620,100 @@ export const TOOL_DEFINITIONS: McpToolDefinition[] = [
         },
       },
       required: ['tenantFilter', 'displayName'],
+    },
+  },
+
+  {
+    name: 'cipp_list_group_members',
+    description:
+      "List the members of one group: Microsoft 365 groups, security groups, distribution lists and mail-enabled security groups all work. " +
+      'Each row has the directory object type (user, group, device, orgContact), display name, UPN and mail. ' +
+      'The result also reports the group\'s type, whether it is dynamic-membership, and whether it is synced from on-premises. ' +
+      'The group is addressed by object id (from cipp_list_groups) or by an exact display name, mail address or mail nickname; ' +
+      'a name that matches several groups is refused, never guessed. A group that does not exist is an error, not an empty list. ' +
+      'CIPP reads at most 999 members in one request and does not page, so a result that size carries a truncation warning. ' +
+      'One tenant per call. Read-only.',
+    annotations: {
+      title: 'List group members',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: true,
+    },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tenantFilter: {
+          type: 'string',
+          description: "Tenant domain name or ID that owns the group. 'allTenants' is not supported.",
+        },
+        groupId: GROUP_ID_PROP,
+      },
+      required: ['tenantFilter', 'groupId'],
+    },
+  },
+  {
+    name: 'cipp_add_group_member',
+    description:
+      '⚠ HIGH-IMPACT. Adds one or more users to a group, which can grant access (shared mailboxes, SharePoint and Teams sites, ' +
+      'Conditional Access and licensing groups) or change who receives mail. To undo, remove only the users this call actually added (see the status and failures in the result; someone who was already a member would lose access if removed). ' +
+      'Works for Microsoft 365 groups, security groups, distribution lists and mail-enabled security groups: CIPP picks the path itself ' +
+      '(Graph for Microsoft 365 and security groups, Exchange Online for distribution lists and mail-enabled security groups, which Graph cannot change). ' +
+      'Members are given as UPN, mail address or object id. Dynamic-membership groups are refused. ' +
+      'If only some members could be added the result status is "partial" and lists the failures: do not report full success. ' +
+      'Adding someone who is already a member is reported as a failure by CIPP. ' +
+      'Exchange-backed groups can take a few minutes to show the change everywhere. Needs the Identity.Group.ReadWrite role in CIPP and CIPP 10.9.0 or later. ' +
+      'Confirm with the user before invoking.',
+    annotations: {
+      title: 'Add group member (high-impact)',
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tenantFilter: {
+          type: 'string',
+          description: "Tenant domain name or ID that owns the group. 'allTenants' is not supported.",
+        },
+        groupId: GROUP_ID_PROP,
+        members: GROUP_MEMBERS_PROP,
+      },
+      required: ['tenantFilter', 'groupId', 'members'],
+    },
+  },
+  {
+    name: 'cipp_remove_group_member',
+    description:
+      '⚠ HIGH-IMPACT. Removes one or more users from a group, which can revoke access (shared mailboxes, SharePoint and Teams sites, ' +
+      'Conditional Access and licensing groups) or stop mail delivery to them. To undo, add back only the users this call actually removed (see the status and failures in the result). ' +
+      'Works for Microsoft 365 groups, security groups, distribution lists and mail-enabled security groups: CIPP picks the path itself ' +
+      '(Graph for Microsoft 365 and security groups, Exchange Online for distribution lists and mail-enabled security groups). ' +
+      'Members are given as UPN, mail address or object id. Dynamic-membership groups are refused. ' +
+      'If only some members could be removed the result status is "partial" and lists the failures: do not report full success. ' +
+      'Removing someone who is not a member is reported as a failure by CIPP. ' +
+      'Exchange-backed groups can take a few minutes to show the change everywhere. Needs the Identity.Group.ReadWrite role in CIPP and CIPP 10.9.0 or later. ' +
+      'Confirm with the user before invoking.',
+    annotations: {
+      title: 'Remove group member (high-impact)',
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tenantFilter: {
+          type: 'string',
+          description: "Tenant domain name or ID that owns the group. 'allTenants' is not supported.",
+        },
+        groupId: GROUP_ID_PROP,
+        members: GROUP_MEMBERS_PROP,
+      },
+      required: ['tenantFilter', 'groupId', 'members'],
     },
   },
 
@@ -1383,7 +1493,13 @@ export const TOOL_CATEGORIES: Record<string, string[]> = {
     'cipp_list_user_groups',
     'cipp_list_user_signin_logs',
   ],
-  groups: ['cipp_list_groups', 'cipp_create_group'],
+  groups: [
+    'cipp_list_groups',
+    'cipp_create_group',
+    'cipp_list_group_members',
+    'cipp_add_group_member',
+    'cipp_remove_group_member',
+  ],
   mailboxes: [
     'cipp_list_mailboxes',
     'cipp_list_mailbox_permissions',
