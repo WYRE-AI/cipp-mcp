@@ -249,6 +249,32 @@ export class CippToolHandler {
           break;
         }
 
+        case 'cipp_list_group_members': {
+          const { tenantFilter, groupId } = args as { tenantFilter: string; groupId: string };
+          result = await this.cippService.listGroupMembers(tenantFilter, groupId);
+          break;
+        }
+
+        case 'cipp_add_group_member': {
+          const { tenantFilter, groupId, members } = args as {
+            tenantFilter: string;
+            groupId: string;
+            members: string[];
+          };
+          result = await this.cippService.addGroupMembers(tenantFilter, groupId, members);
+          break;
+        }
+
+        case 'cipp_remove_group_member': {
+          const { tenantFilter, groupId, members } = args as {
+            tenantFilter: string;
+            groupId: string;
+            members: string[];
+          };
+          result = await this.cippService.removeGroupMembers(tenantFilter, groupId, members);
+          break;
+        }
+
         // -----------------------------------------------------------------------
         // Mailboxes
         // -----------------------------------------------------------------------
