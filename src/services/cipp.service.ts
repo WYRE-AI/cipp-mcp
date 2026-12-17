@@ -931,6 +931,56 @@ function graphCollectionRows(raw: unknown, endpoint: string): Record<string, unk
   );
 }
 
+/** What {@link CippService.getShadowAi} returns: CIPP's `ListShadowAI` body, plus warnings. */
+export interface ShadowAiReport {
+  tenantFilter: string;
+  summary: Record<string, unknown>;
+  byCategory: unknown[];
+  byRisk: unknown[];
+  topTools: unknown[];
+  /** AI software found on managed devices (Intune detected apps). */
+  detectedApps: Record<string, unknown>[];
+  /** AI applications present in Entra (service principals), with last-7-day sign-in usage. */
+  consentedApps: Record<string, unknown>[];
+  warnings?: string[];
+}
+
+export type CopilotUsageType = 'Adoption' | 'Trend' | 'UserDetail';
+
+/** What {@link CippService.listCopilotUsage} returns. */
+export interface CopilotUsageReport {
+  tenantFilter: string;
+  type: CopilotUsageType;
+  period: string;
+  returned: number;
+  /** Rows CIPP returned before `limit` was applied. */
+  total: number;
+  rows: Record<string, unknown>[];
+  warnings?: string[];
+}
+
+const COPILOT_USAGE_TYPES: readonly CopilotUsageType[] = ['Adoption', 'Trend', 'UserDetail'];
+const COPILOT_DEFAULT_PERIOD = 'D28';
+const COPILOT_DEFAULT_LIMIT = 100;
+const COPILOT_MAX_LIMIT = 1000;
+
+/** Shadow AI and Copilot usage are read for one tenant; CIPP has no all-tenants branch for either. */
+function assertSingleTenant(tenantFilter: string, tool: string): void {
+  if (tenantFilter.trim().toLowerCase() === 'alltenants') {
+    throw new McpError(
+      ErrorCode.InvalidParams,
+      `${tool} reads one tenant at a time; allTenants is not supported. Name the tenant domain or ID.`
+    );
+  }
+}
+
+/** Keep object rows from a CIPP array body; CIPP can collapse an empty PowerShell array to `[null]`. */
+function objectRows(value: unknown): Record<string, unknown>[] {
+  return (Array.isArray(value) ? value : []).filter(
+    (row): row is Record<string, unknown> => typeof row === 'object' && row !== null && !Array.isArray(row)
+  );
+}
+
 /** Live Secure Score reads are per tenant. AllTenants is the nightly cache, which this does not call. */
 function assertSecureScoreSingleTenant(tenantFilter: string, tool: string): void {
   if (tenantFilter.trim().toLowerCase() === 'alltenants') {
@@ -1176,6 +1226,105 @@ function isUserNotFoundYet(err: unknown): err is CippHttpError {
 }
 
 // ---------------------------------------------------------------------------
+// Group membership
+// ---------------------------------------------------------------------------
+
+/** GUID shape `Resolve-CIPPDirectoryId` and Graph treat as an object id. */
+const GUID_RE = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+
+/** The four group kinds CIPP's `Get-CIPPGroupType` distinguishes. */
+export type GroupKind = 'Microsoft 365' | 'Mail-Enabled Security' | 'Distribution List' | 'Security';
+
+/** Most members one add/remove call may carry. Larger batches belong in CIPP's own UI. */
+export const GROUP_MEMBERS_MAX_PER_CALL = 50;
+
+/**
+ * Graph's `$top` on `groups/{id}/members` in `Invoke-ListGroups`. The endpoint
+ * does not page past it, so a result this size may be truncated.
+ */
+const GROUP_MEMBERS_PAGE_LIMIT = 999;
+
+/** Group fields `Invoke-ListGroups` returns that this service reads. */
+interface RawGroupInfo {
+  id?: string;
+  displayName?: string;
+  mail?: string;
+  mailNickname?: string;
+  mailEnabled?: boolean;
+  securityEnabled?: boolean;
+  groupTypes?: string[];
+  onPremisesSyncEnabled?: boolean | null;
+  membershipRule?: string | null;
+}
+
+/** A group as the group-membership tools report it. */
+export interface GroupSummary {
+  id: string;
+  displayName?: string;
+  mail?: string;
+  groupType: GroupKind | 'Unknown';
+  dynamicMembership: boolean;
+  onPremisesSynced: boolean;
+  /** True when membership changes go through Exchange Online rather than Graph. */
+  exchangeBacked: boolean;
+}
+
+/** One member of a group. */
+export interface GroupMemberRow {
+  id?: string;
+  /** Directory object kind, e.g. `user`, `group`, `device`, `orgContact`. */
+  type: string;
+  displayName?: string;
+  userPrincipalName?: string;
+  mail?: string;
+}
+
+/** What {@link CippService.listGroupMembers} returns. */
+export interface GroupMembersListing {
+  tenantFilter: string;
+  group: GroupSummary;
+  memberCount: number;
+  countsByType: Record<string, number>;
+  members: GroupMemberRow[];
+  warnings?: string[];
+}
+
+/** What {@link CippService.addGroupMembers} and {@link CippService.removeGroupMembers} return. */
+export interface GroupMembershipChange {
+  tenantFilter: string;
+  action: 'add' | 'remove';
+  group: GroupSummary;
+  requested: string[];
+  /** `completed` = CIPP reported no failures; `partial` = some members failed. */
+  status: 'completed' | 'partial';
+  results: string[];
+  failures: string[];
+  message: string;
+}
+
+/** Classify a group exactly as `Get-CIPPGroupType` does, from Graph's flags. */
+function classifyGroup(g: RawGroupInfo): GroupKind | 'Unknown' {
+  if (Array.isArray(g.groupTypes) && g.groupTypes.includes('Unified')) return 'Microsoft 365';
+  if (g.mailEnabled && g.securityEnabled) return 'Mail-Enabled Security';
+  if (g.mailEnabled) return 'Distribution List';
+  if (g.securityEnabled) return 'Security';
+  return 'Unknown';
+}
+
+function summariseGroup(g: RawGroupInfo): GroupSummary {
+  const groupType = classifyGroup(g);
+  return {
+    id: String(g.id),
+    ...(g.displayName !== undefined ? { displayName: g.displayName } : {}),
+    ...(g.mail ? { mail: g.mail } : {}),
+    groupType,
+    dynamicMembership: Array.isArray(g.groupTypes) && g.groupTypes.includes('DynamicMembership'),
+    onPremisesSynced: g.onPremisesSyncEnabled === true,
+    exchangeBacked: groupType === 'Distribution List' || groupType === 'Mail-Enabled Security',
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Service
 // ---------------------------------------------------------------------------
 
@@ -1384,7 +1533,19 @@ export class CippService {
       );
     }
 
-    const text = await response.text();
+    let text: string;
+    try {
+      text = await response.text();
+    } catch (err) {
+      // The connection can drop after the status line, with the request already
+      // applied upstream. Same class and prefix as a failed send.
+      const message = err instanceof Error ? err.message : String(err);
+      this.logger.error('CIPP API network error reading response body', { method, url: url.toString(), error: message });
+      throw new McpError(
+        ErrorCode.InternalError,
+        `Network error communicating with CIPP API (${method} ${url.toString()}): connection failed while reading the response: ${message}`
+      );
+    }
     if (text.trim() === '') {
       // Some CIPP endpoints legitimately return HTTP 200 with an empty body.
       // Treat that as "no content" rather than crashing on a JSON parse error.
@@ -1741,16 +1902,24 @@ export class CippService {
    *
    * @param tenantFilter - Tenant domain or identifier.
    * @param userId       - Azure AD object ID of the user.
+   * @param mustChange   - When true, CIPP sets forceChangePasswordNextSignIn
+   *                       (request body `MustChange`). Defaults to false to
+   *                       match ExecResetPass when the flag is omitted.
    *
    * CIPP's `Set-CIPPResetPassword` always generates the password itself
    * (`New-passwordString`) and ignores any supplied one, so none is sent. The
    * response carries the generated password, or a PWPush link when PWPush is
    * enabled in CIPP; treat it as a secret.
    */
-  async resetPassword<T = unknown>(tenantFilter: string, userId: string): Promise<T> {
+  async resetPassword<T = unknown>(
+    tenantFilter: string,
+    userId: string,
+    mustChange = false
+  ): Promise<T> {
     return this.request<T>('POST', 'ExecResetPass', undefined, {
       tenantFilter,
       ID: userId,
+      MustChange: mustChange,
     });
   }
 
@@ -2078,6 +2247,363 @@ export class CippService {
     groupData: Record<string, unknown>
   ): Promise<T> {
     return this.request<T>('POST', 'AddGroup', undefined, { tenantFilter, ...groupData });
+  }
+
+  /**
+   * Resolve a group reference to its object id.
+   *
+   * `Invoke-ListGroups?groupID=` and `Invoke-ExecGroupMembers` both address the
+   * group by object id (Graph `groups/{id}`), so a display name or mail
+   * address is looked up in the tenant's group list first. The match is exact
+   * (case-insensitive), tried against display name, then mail address, then
+   * mail nickname, and the first field that matches must match exactly one
+   * group: guessing between two groups would change membership on the wrong
+   * one.
+   */
+  private async resolveGroupId(tenantFilter: string, group: string): Promise<string> {
+    if (!nonEmpty(group)) {
+      throw new McpError(ErrorCode.InvalidParams, 'groupId is required: an object id, or an exact display name, mail address or mail nickname.');
+    }
+    const wanted = group.trim();
+    if (GUID_RE.test(wanted)) return wanted;
+
+    const listing = await this.request<unknown>('GET', 'ListGroups', { tenantFilter });
+    const rows = (Array.isArray(listing) ? listing : []) as RawGroupInfo[];
+    const needle = wanted.toLowerCase();
+    const named = rows.filter((g) => g.id);
+    // Tiered, so a group whose nickname happens to equal another group's name
+    // cannot make a plain display-name lookup ambiguous: the first field that
+    // matches anything decides.
+    let matches: RawGroupInfo[] = [];
+    for (const field of ['displayName', 'mail', 'mailNickname'] as const) {
+      matches = named.filter((g) => {
+        const v = g[field];
+        return typeof v === 'string' && v.trim().toLowerCase() === needle;
+      });
+      if (matches.length > 0) break;
+    }
+
+    if (matches.length === 1) return String(matches[0].id);
+    if (matches.length === 0) {
+      throw new McpError(
+        ErrorCode.InvalidParams,
+        `No group in ${tenantFilter} has the display name, mail address or mail nickname "${wanted}". ` +
+          'Pass the group\'s object id, or find it with cipp_list_groups.'
+      );
+    }
+    const candidates = matches
+      .slice(0, 10)
+      .map((g) => `${g.displayName ?? '(no name)'} [${classifyGroup(g)}] ${g.id}`)
+      .join('; ');
+    throw new McpError(
+      ErrorCode.InvalidParams,
+      `"${wanted}" matches ${matches.length} groups in ${tenantFilter}, so none was changed or read. ` +
+        `Pass the object id of the one you mean: ${candidates}.`
+    );
+  }
+
+  /**
+   * Read one group (and, optionally, its members) through `ListGroups`.
+   *
+   * With `groupID` set, `Invoke-ListGroups` sends one Graph bulk request and
+   * returns `{ groupInfo, members, owners, ... }`. A sub-request that fails
+   * does not fail the call: a group that does not exist comes back as HTTP 200
+   * with `groupInfo` holding Graph's error object and `members` empty, which
+   * reads exactly like an empty group. The missing `id` is the only tell, so
+   * it is checked here.
+   *
+   * `groupType` is deliberately not sent: upstream only uses it to make extra
+   * Exchange calls this service has no use for.
+   */
+  private async readGroup(
+    tenantFilter: string,
+    groupId: string,
+    withMembers: boolean
+  ): Promise<{ group: RawGroupInfo; members: Record<string, unknown>[] }> {
+    const raw = await this.request<unknown>('GET', 'ListGroups', {
+      tenantFilter,
+      groupID: groupId,
+      ...(withMembers ? { members: true } : {}),
+    });
+    const body = (Array.isArray(raw) ? raw[0] : raw) as
+      | { groupInfo?: RawGroupInfo & { error?: { message?: string; code?: string } }; members?: unknown }
+      | undefined;
+    const info = body?.groupInfo;
+    if (!info || !info.id) {
+      const reason = info?.error?.message ?? info?.error?.code;
+      throw new McpError(
+        ErrorCode.InvalidParams,
+        `Group ${groupId} was not found in ${tenantFilter}` +
+          (reason ? ` (Graph: ${reason})` : '') +
+          '. An empty member list would be misleading, so nothing was returned. ' +
+          'Check the id with cipp_list_groups.'
+      );
+    }
+    // A real group always comes back with a members array (possibly empty). A
+    // missing one means the members read did not return, which must not be
+    // reported as "no members": that would pass an unverified revocation off as
+    // a confirmed one. A lone object is how PowerShell may serialise one row.
+    const rawMembers = body?.members;
+    if (withMembers && (rawMembers === undefined || rawMembers === null || typeof rawMembers !== 'object')) {
+      throw new McpError(
+        ErrorCode.InternalError,
+        `CIPP returned group ${groupId} without a usable member list, so its membership could not be read. ` +
+          'An empty list would be misleading; retry, and check the group in the Microsoft 365 or Exchange admin centre if it persists.'
+      );
+    }
+    const memberList = Array.isArray(rawMembers) ? rawMembers : rawMembers ? [rawMembers] : [];
+    const members = (memberList as Record<string, unknown>[]).filter((m) => m && typeof m === 'object');
+    return { group: info, members };
+  }
+
+  /**
+   * List the members of a group, whatever its type.
+   * Calls `ListGroups` with `groupID` and `members=true`
+   * (`Invoke-ListGroups.ps1`, role Identity.Group.Read).
+   *
+   * Graph's `groups/{id}/members` answers for Microsoft 365 groups, security
+   * groups, distribution lists and mail-enabled security groups alike; only
+   * *writing* membership differs by type. Members can be users, contacts,
+   * devices or nested groups, so each row carries its directory object type.
+   *
+   * @param tenantFilter - Tenant domain or id (`allTenants` is not supported).
+   * @param group        - Group object id, or an exact display name / mail address.
+   */
+  async listGroupMembers(tenantFilter: string, group: string): Promise<GroupMembersListing> {
+    this.assertSingleTenant(tenantFilter);
+    const groupId = await this.resolveGroupId(tenantFilter, group);
+    const { group: info, members } = await this.readGroup(tenantFilter, groupId, true);
+
+    const rows: GroupMemberRow[] = members.map((m) => {
+      const odataType = typeof m['@odata.type'] === 'string' ? (m['@odata.type'] as string) : '';
+      const type = odataType.replace(/^#microsoft\.graph\./, '') || (m.userPrincipalName ? 'user' : 'directoryObject');
+      const str = (v: unknown): string | undefined => (typeof v === 'string' && v !== '' ? v : undefined);
+      return {
+        ...(str(m.id) ? { id: str(m.id) } : {}),
+        type,
+        ...(str(m.displayName) ? { displayName: str(m.displayName) } : {}),
+        ...(str(m.userPrincipalName) ? { userPrincipalName: str(m.userPrincipalName) } : {}),
+        ...(str(m.mail) ? { mail: str(m.mail) } : {}),
+      };
+    });
+    rows.sort((a, b) =>
+      (a.displayName ?? a.userPrincipalName ?? '').localeCompare(b.displayName ?? b.userPrincipalName ?? '')
+    );
+
+    const countsByType: Record<string, number> = {};
+    for (const r of rows) countsByType[r.type] = (countsByType[r.type] ?? 0) + 1;
+
+    const summary = summariseGroup(info);
+    const warnings: string[] = [];
+    if (rows.length >= GROUP_MEMBERS_PAGE_LIMIT) {
+      warnings.push(
+        `CIPP reads at most ${GROUP_MEMBERS_PAGE_LIMIT} members in one request and does not page past it, ` +
+          'so this list may be truncated. Confirm the full membership in the Microsoft 365 or Exchange admin centre.'
+      );
+    }
+    if (summary.dynamicMembership) {
+      warnings.push('This is a dynamic-membership group: members come from its rule and cannot be added or removed by hand.');
+    }
+
+    return {
+      tenantFilter,
+      group: summary,
+      memberCount: rows.length,
+      countsByType,
+      members: rows,
+      ...(warnings.length > 0 ? { warnings } : {}),
+    };
+  }
+
+  /** `allTenants` has no meaning for a single group, and CIPP would mis-route it. */
+  private assertSingleTenant(tenantFilter: string): void {
+    if (!nonEmpty(tenantFilter)) {
+      throw new McpError(ErrorCode.InvalidParams, 'tenantFilter is required.');
+    }
+    if (/^all\s*tenants$/i.test(tenantFilter.trim())) {
+      throw new McpError(
+        ErrorCode.InvalidParams,
+        'allTenants is not supported for group membership: a group belongs to exactly one tenant. Pass that tenant\'s domain or id.'
+      );
+    }
+  }
+
+  /**
+   * Add members to a group.
+   * Calls `ExecGroupMembers` with `action: "addMember"`.
+   *
+   * Upstream (`Invoke-ExecGroupMembers` -> `Add-CIPPGroupMember`, CIPP 10.9.0+)
+   * classifies the group itself and routes by type: Microsoft 365 and plain
+   * security groups go through Graph (`POST groups/{id}/members/$ref`);
+   * distribution lists and mail-enabled security groups go through Exchange
+   * Online (`Add-DistributionGroupMember`), because Graph refuses to change
+   * them. Members are resolved from object id, UPN or mail address.
+   *
+   * @param tenantFilter - Tenant domain or id.
+   * @param group        - Group object id, or an exact display name / mail address.
+   * @param members      - Object ids, UPNs or mail addresses to add.
+   */
+  async addGroupMembers(tenantFilter: string, group: string, members: string[]): Promise<GroupMembershipChange> {
+    return this.changeGroupMembers('add', tenantFilter, group, members);
+  }
+
+  /**
+   * Remove members from a group.
+   * Calls `ExecGroupMembers` with `action: "removeMember"` (`Remove-CIPPGroupMember`).
+   * Routing by group type is the same as {@link addGroupMembers}.
+   */
+  async removeGroupMembers(tenantFilter: string, group: string, members: string[]): Promise<GroupMembershipChange> {
+    return this.changeGroupMembers('remove', tenantFilter, group, members);
+  }
+
+  private async changeGroupMembers(
+    action: 'add' | 'remove',
+    tenantFilter: string,
+    group: string,
+    members: string[]
+  ): Promise<GroupMembershipChange> {
+    this.assertSingleTenant(tenantFilter);
+    if (!nonEmpty(group)) {
+      throw new McpError(ErrorCode.InvalidParams, 'group is required: an object id, or an exact display name or mail address.');
+    }
+    if (!Array.isArray(members) || members.some((m) => !nonEmpty(m))) {
+      throw new McpError(ErrorCode.InvalidParams, 'members must be a list of object ids, UPNs or mail addresses.');
+    }
+    const requested = [...new Set(members.map((m) => m.trim()))];
+    if (requested.length === 0) {
+      throw new McpError(ErrorCode.InvalidParams, 'members must name at least one user.');
+    }
+    if (requested.length > GROUP_MEMBERS_MAX_PER_CALL) {
+      throw new McpError(
+        ErrorCode.InvalidParams,
+        `At most ${GROUP_MEMBERS_MAX_PER_CALL} members per call; got ${requested.length}. Split the request.`
+      );
+    }
+
+    // Resolve and classify the group before any write. A name resolves to a
+    // unique id, a missing group is refused rather than reported as a change,
+    // and the type tells the caller which path CIPP will take.
+    const groupId = await this.resolveGroupId(tenantFilter, group);
+    const { group: info } = await this.readGroup(tenantFilter, groupId, false);
+    const summary = summariseGroup(info);
+    const verb = action === 'add' ? 'add to' : 'remove from';
+
+    if (summary.dynamicMembership) {
+      throw new McpError(
+        ErrorCode.InvalidParams,
+        `"${summary.displayName ?? groupId}" is a dynamic-membership group, so members cannot be ${action === 'add' ? 'added' : 'removed'} by hand: ` +
+          'its rule decides who belongs. Change the membership rule in Entra instead. Nothing was changed.'
+      );
+    }
+
+    let response: { Results?: unknown };
+    try {
+      response = await this.request<{ Results?: unknown }>('POST', 'ExecGroupMembers', undefined, {
+        action: action === 'add' ? 'addMember' : 'removeMember',
+        groupId: summary.id,
+        tenantFilter,
+        users: requested,
+      });
+    } catch (err) {
+      throw this.explainGroupMembersError(err, summary, verb);
+    }
+
+    // Upstream throws when *every* member failed (HTTP 500, handled above) and
+    // answers HTTP 200 with a combined sentence when at least one succeeded:
+    // "Successfully added A to group G. Failed to add B (reason)."
+    const { results } = interpretResults(response?.Results);
+    const pastTense = action === 'add' ? 'added' : 'removed';
+    if (results.length === 0) {
+      throw new McpError(
+        ErrorCode.InternalError,
+        `CIPP returned HTTP 200 with no result for the ${action} request on "${summary.displayName ?? summary.id}". ` +
+          'Check the membership with cipp_list_group_members before assuming it changed.'
+      );
+    }
+    const text = results.join(' ');
+    const failedPart = /Failed to (?:add|remove) (.*)$/s.exec(text);
+    const failureDetails = failedPart ? failedPart[1].replace(/\.\s*$/, '').split(/;\s+/).filter(Boolean) : [];
+    const acknowledged = new RegExp(`Successfully ${pastTense} .+? (?:to|from) group `, 'is').test(text);
+
+    // `completed` needs CIPP's own acknowledgment sentence. A reply without
+    // one is never reported as a change, whatever else it says.
+    if (!acknowledged) {
+      throw new McpError(
+        ErrorCode.InternalError,
+        `CIPP reported HTTP 200 but did not confirm that any member was ${pastTense} (${results.length} result ${results.length === 1 ? 'entry' : 'entries'} without CIPP's "Successfully ${pastTense} ..." sentence; see the CIPP logs for the text). ` +
+          'Check the membership with cipp_list_group_members before retrying.'
+      );
+    }
+
+    // Anything left after the acknowledgment sentence that still reads as a
+    // failure (wording outside CIPP's documented "Failed to ..." sentence)
+    // downgrades the result: `partial` makes the caller verify, `completed`
+    // would let it report a grant or revocation that did not fully happen.
+    const afterAck = text.replace(new RegExp(`Successfully ${pastTense} .+? (?:to|from) group .*?\\.(?:\\s|$)`, 'is'), '');
+    const unrecognisedFailure = failureDetails.length === 0 && CIPP_FAILURE_RE.test(afterAck);
+    const partial = failureDetails.length > 0 || unrecognisedFailure;
+    return {
+      tenantFilter,
+      action,
+      group: summary,
+      requested,
+      status: partial ? 'partial' : 'completed',
+      results,
+      failures: failureDetails.length > 0 ? failureDetails : unrecognisedFailure ? [afterAck.trim()] : [],
+      message: partial
+        ? `Only some members were ${pastTense}, or CIPP's reply carried unexpected failure wording. Do NOT report full success; verify with cipp_list_group_members: ${text}`
+        : `${text}${summary.exchangeBacked ? ' (Exchange Online group: it can take a few minutes to show everywhere.)' : ''}`,
+    };
+  }
+
+  /** Turn an ExecGroupMembers HTTP error into an actionable one. */
+  private explainGroupMembersError(
+    err: unknown,
+    group: GroupSummary,
+    verb: string
+  ): unknown {
+    const name = group.displayName ?? group.id;
+    if (!(err instanceof CippHttpError)) {
+      // A dropped connection or timeout can happen after CIPP received the
+      // write, so the request may have applied, partly applied, or not at all.
+      // CIPP gives no receipt to reconcile against: the caller must read the
+      // membership back before deciding whether to retry.
+      if (err instanceof McpError && /Network error/i.test(err.message)) {
+        return new McpError(
+          ErrorCode.InternalError,
+          `${err.message} The outcome of the request to ${verb} "${name}" is unknown: it may have applied in full, in part, or not at all. ` +
+            'Check cipp_list_group_members before retrying.'
+        );
+      }
+      return err;
+    }
+    if (err.status === 404) {
+      return new McpError(
+        ErrorCode.InternalError,
+        `CIPP returned HTTP 404: this host has no ExecGroupMembers endpoint, so it cannot ${verb} "${name}" (the endpoint ships in CIPP 10.9.0 and later). ` +
+          'Upgrade CIPP, then retry. Nothing was changed.'
+      );
+    }
+    if (err.status === 401 || err.status === 403) {
+      return new McpError(
+        ErrorCode.InternalError,
+        `CIPP refused the request (HTTP ${err.status}). Changing group membership needs the Identity.Group.ReadWrite role on the CIPP API client; reading needs only Identity.Group.Read. Nothing was changed.`
+      );
+    }
+    let detail = err.responseBody;
+    try {
+      const parsed = JSON.parse(err.responseBody) as { Results?: unknown };
+      if (parsed?.Results !== undefined) detail = interpretResults(parsed.Results).results.join(' ');
+    } catch {
+      // body was not JSON; keep it as text
+    }
+    return new McpError(
+      ErrorCode.InternalError,
+      `CIPP could not ${verb} "${name}" [${group.groupType}] (HTTP ${err.status}): ${detail || 'no response body'}. ` +
+        (err.status === 500
+          ? 'CIPP answers 500 only when no member was changed.'
+          : 'The outcome is unknown: check cipp_list_group_members before retrying.')
+    );
   }
 
   // -------------------------------------------------------------------------
@@ -2682,6 +3208,144 @@ export class CippService {
       deprecated: controls.filter((control) => control.deprecated === true).length,
       ...(warnings.length > 0 && { warnings }),
       controls,
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // Shadow AI and Copilot usage
+  // -------------------------------------------------------------------------
+
+  /**
+   * Shadow AI overview for a tenant. Calls `ListShadowAI`
+   * (`Get-CIPPShadowAIReport`), which matches CIPP's CACHED Intune detected
+   * apps, service principals and OAuth grants against its curated AI catalog.
+   * Nothing is enumerated live except a bounded 7-day sign-in lookup.
+   *
+   * @param tenantFilter   - Tenant domain or GUID. `allTenants` is rejected.
+   * @param params.detail  - Keep per-device and per-user rows (`managedDevices`,
+   *                         `applicationUsers`). Off by default: they grow with
+   *                         the tenant and the counts are already in each row.
+   */
+  async getShadowAi(
+    tenantFilter: string,
+    params: { detail?: boolean } = {}
+  ): Promise<ShadowAiReport> {
+    assertSingleTenant(tenantFilter, 'cipp_get_shadow_ai');
+
+    const body = asRecord(await this.request<unknown>('GET', 'ListShadowAI', { tenantFilter }));
+    const summary = asRecord(body.summary);
+    const without = (field: string) => (row: Record<string, unknown>) => {
+      if (params.detail) return row;
+      const { [field]: _omitted, ...rest } = row;
+      return rest;
+    };
+
+    const warnings: string[] = [];
+    if (summary.intuneSynced === false) {
+      warnings.push(
+        "CIPP's cached Intune detected-apps dataset has no rows for this tenant (it may never have been synced, " +
+          'or the sync may have returned nothing), so detectedApps being empty is not evidence that no AI software is installed.'
+      );
+    }
+    if (summary.entraSynced === false) {
+      warnings.push(
+        "CIPP's cached service-principal dataset has no rows for this tenant (it may never have been synced, " +
+          'or the sync may have returned nothing), so consentedApps being empty is not evidence that no AI apps are consented.'
+      );
+    }
+    const consentedApps = objectRows(body.consentedApps).map(without('applicationUsers'));
+    if (consentedApps.length > 0) {
+      warnings.push(
+        'activeUsersLast7Days and signInsLast7Days default to 0 and are only filled when the best-effort sign-in ' +
+          'lookup succeeds (it is skipped without Entra P1 and covers only the first 15 matched apps), so 0 does not establish zero activity.'
+      );
+    }
+
+    return {
+      tenantFilter,
+      summary,
+      byCategory: Array.isArray(body.byCategory) ? body.byCategory : [],
+      byRisk: Array.isArray(body.byRisk) ? body.byRisk : [],
+      topTools: Array.isArray(body.topTools) ? body.topTools : [],
+      detectedApps: objectRows(body.detectedApps).map(without('managedDevices')),
+      consentedApps,
+      ...(warnings.length > 0 && { warnings }),
+    };
+  }
+
+  /**
+   * Microsoft 365 Copilot usage reports for a tenant. Calls `ListCopilotUsage`,
+   * which flattens Graph's `copilot/reports/getMicrosoft365Copilot*` reports:
+   * `Adoption` (enabled vs active users per product), `Trend` (per-date counts)
+   * or `UserDetail` (last activity per user per app).
+   *
+   * @param tenantFilter   - Tenant domain or GUID. `allTenants` is rejected.
+   * @param params.type    - Report to read. Defaults to `Adoption`.
+   * @param params.period  - Graph period such as `D28` (default) or `D90`.
+   * @param params.limit   - Maximum rows returned, 1-1000. Defaults to 100.
+   */
+  async listCopilotUsage(
+    tenantFilter: string,
+    params: { type?: CopilotUsageType; period?: string; limit?: number } = {}
+  ): Promise<CopilotUsageReport> {
+    assertSingleTenant(tenantFilter, 'cipp_list_copilot_usage');
+
+    const type = params.type ?? 'Adoption';
+    if (!COPILOT_USAGE_TYPES.includes(type)) {
+      throw new McpError(
+        ErrorCode.InvalidParams,
+        `type must be one of ${COPILOT_USAGE_TYPES.join(', ')}; got ${String(type)}.`
+      );
+    }
+    const period = params.period ?? COPILOT_DEFAULT_PERIOD;
+    if (!/^D\d{1,3}$/.test(period)) {
+      throw new McpError(
+        ErrorCode.InvalidParams,
+        `period must look like D7, D28, D30 or D90; got ${String(params.period)}.`
+      );
+    }
+    const limit = params.limit ?? COPILOT_DEFAULT_LIMIT;
+    if (!Number.isInteger(limit) || limit < 1 || limit > COPILOT_MAX_LIMIT) {
+      throw new McpError(
+        ErrorCode.InvalidParams,
+        `limit must be an integer between 1 and ${COPILOT_MAX_LIMIT}; got ${String(params.limit)}.`
+      );
+    }
+
+    // ListCopilotUsage replies with a bare array; accept { Results } as other list endpoints do.
+    const raw = await this.request<unknown>('GET', 'ListCopilotUsage', {
+      tenantFilter,
+      Type: type,
+      period,
+    });
+    const all = objectRows(Array.isArray(raw) ? raw : asRecord(raw).Results);
+
+    // CIPP always answers Adoption with one row per product; with no Graph summary every count is null.
+    const noData =
+      all.length === 0 ||
+      (type === 'Adoption' && all.every((row) => row.enabledUsers == null && row.activeUsers == null));
+
+    const warnings: string[] = [];
+    if (noData) {
+      warnings.push(
+        `No Copilot ${type} data was returned for ${tenantFilter} (${period}). This is not zero usage: ` +
+          'the tenant may have no Microsoft 365 Copilot licences or report data, or CIPP may lack ' +
+          'Reports.Read.All via GDAP.'
+      );
+    } else if (all.length > limit) {
+      warnings.push(
+        `Returned ${limit} of ${all.length} rows. Raise limit (maximum ${COPILOT_MAX_LIMIT}) to see more.`
+      );
+    }
+
+    return {
+      tenantFilter,
+      type,
+      period,
+      returned: Math.min(all.length, limit),
+      total: all.length,
+      rows: all.slice(0, limit),
+      ...(warnings.length > 0 && { warnings }),
     };
   }
 

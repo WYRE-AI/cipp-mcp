@@ -46,6 +46,22 @@ const USER_ID_PROP = {
     "The target user's Azure AD object ID or User Principal Name (UPN, e.g. alice@contoso.com).",
 };
 
+const GROUP_ID_PROP = {
+  type: 'string',
+  description:
+    "The group's object ID (a GUID, from cipp_list_groups), or its exact display name, mail address or mail nickname. " +
+    'A name that matches more than one group is refused.',
+};
+
+const GROUP_MEMBERS_PROP = {
+  type: 'array',
+  items: { type: 'string', minLength: 1 },
+  minItems: 1,
+  maxItems: 50,
+  description:
+    'Users to change, each as a User Principal Name, mail address or Entra object ID (up to 50 per call).',
+};
+
 // ---------------------------------------------------------------------------
 // Tool Definitions
 // ---------------------------------------------------------------------------
@@ -251,6 +267,7 @@ export const TOOL_DEFINITIONS: McpToolDefinition[] = [
       '⚠ HIGH-IMPACT. Resets a user\'s password, invalidating their current ' +
       'password. CIPP always generates the new password itself (a caller cannot choose one) and returns it ' +
       'in the response, or a PWPush link if PWPush is enabled in CIPP, so treat the response as a secret. ' +
+      'Optional mustChange (default false) sets forceChangePasswordNextSignIn so the user must change the password at next sign-in. ' +
       'The previous password cannot be restored; resetting again issues another new one. Confirm with the user before invoking.',
     annotations: {
       title: 'Reset password (reversible)',
@@ -264,6 +281,11 @@ export const TOOL_DEFINITIONS: McpToolDefinition[] = [
       properties: {
         tenantFilter: TENANT_FILTER_PROP,
         userId: USER_ID_PROP,
+        mustChange: {
+          type: 'boolean',
+          description:
+            'When true, the user must change the password at next sign-in (CIPP MustChange / forceChangePasswordNextSignIn). Defaults to false.',
+        },
       },
       required: ['tenantFilter', 'userId'],
     },
@@ -601,6 +623,100 @@ export const TOOL_DEFINITIONS: McpToolDefinition[] = [
     },
   },
 
+  {
+    name: 'cipp_list_group_members',
+    description:
+      "List the members of one group: Microsoft 365 groups, security groups, distribution lists and mail-enabled security groups all work. " +
+      'Each row has the directory object type (user, group, device, orgContact), display name, UPN and mail. ' +
+      'The result also reports the group\'s type, whether it is dynamic-membership, and whether it is synced from on-premises. ' +
+      'The group is addressed by object id (from cipp_list_groups) or by an exact display name, mail address or mail nickname; ' +
+      'a name that matches several groups is refused, never guessed. A group that does not exist is an error, not an empty list. ' +
+      'CIPP reads at most 999 members in one request and does not page, so a result that size carries a truncation warning. ' +
+      'One tenant per call. Read-only.',
+    annotations: {
+      title: 'List group members',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: true,
+    },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tenantFilter: {
+          type: 'string',
+          description: "Tenant domain name or ID that owns the group. 'allTenants' is not supported.",
+        },
+        groupId: GROUP_ID_PROP,
+      },
+      required: ['tenantFilter', 'groupId'],
+    },
+  },
+  {
+    name: 'cipp_add_group_member',
+    description:
+      '⚠ HIGH-IMPACT. Adds one or more users to a group, which can grant access (shared mailboxes, SharePoint and Teams sites, ' +
+      'Conditional Access and licensing groups) or change who receives mail. To undo, remove only the users this call actually added (see the status and failures in the result; someone who was already a member would lose access if removed). ' +
+      'Works for Microsoft 365 groups, security groups, distribution lists and mail-enabled security groups: CIPP picks the path itself ' +
+      '(Graph for Microsoft 365 and security groups, Exchange Online for distribution lists and mail-enabled security groups, which Graph cannot change). ' +
+      'Members are given as UPN, mail address or object id. Dynamic-membership groups are refused. ' +
+      'If only some members could be added the result status is "partial" and lists the failures: do not report full success. ' +
+      'Adding someone who is already a member is reported as a failure by CIPP. ' +
+      'Exchange-backed groups can take a few minutes to show the change everywhere. Needs the Identity.Group.ReadWrite role in CIPP and CIPP 10.9.0 or later. ' +
+      'Confirm with the user before invoking.',
+    annotations: {
+      title: 'Add group member (high-impact)',
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tenantFilter: {
+          type: 'string',
+          description: "Tenant domain name or ID that owns the group. 'allTenants' is not supported.",
+        },
+        groupId: GROUP_ID_PROP,
+        members: GROUP_MEMBERS_PROP,
+      },
+      required: ['tenantFilter', 'groupId', 'members'],
+    },
+  },
+  {
+    name: 'cipp_remove_group_member',
+    description:
+      '⚠ HIGH-IMPACT. Removes one or more users from a group, which can revoke access (shared mailboxes, SharePoint and Teams sites, ' +
+      'Conditional Access and licensing groups) or stop mail delivery to them. To undo, add back only the users this call actually removed (see the status and failures in the result). ' +
+      'Works for Microsoft 365 groups, security groups, distribution lists and mail-enabled security groups: CIPP picks the path itself ' +
+      '(Graph for Microsoft 365 and security groups, Exchange Online for distribution lists and mail-enabled security groups). ' +
+      'Members are given as UPN, mail address or object id. Dynamic-membership groups are refused. ' +
+      'If only some members could be removed the result status is "partial" and lists the failures: do not report full success. ' +
+      'Removing someone who is not a member is reported as a failure by CIPP. ' +
+      'Exchange-backed groups can take a few minutes to show the change everywhere. Needs the Identity.Group.ReadWrite role in CIPP and CIPP 10.9.0 or later. ' +
+      'Confirm with the user before invoking.',
+    annotations: {
+      title: 'Remove group member (high-impact)',
+      readOnlyHint: false,
+      destructiveHint: true,
+      idempotentHint: false,
+      openWorldHint: true,
+    },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tenantFilter: {
+          type: 'string',
+          description: "Tenant domain name or ID that owns the group. 'allTenants' is not supported.",
+        },
+        groupId: GROUP_ID_PROP,
+        members: GROUP_MEMBERS_PROP,
+      },
+      required: ['tenantFilter', 'groupId', 'members'],
+    },
+  },
+
   // -------------------------------------------------------------------------
   // Mailbox tools
   // -------------------------------------------------------------------------
@@ -931,6 +1047,83 @@ export const TOOL_DEFINITIONS: McpToolDefinition[] = [
     },
     annotations: {
       title: 'List Secure Score controls',
+      readOnlyHint: true,
+      destructiveHint: false,
+    },
+  },
+  {
+    name: 'cipp_get_shadow_ai',
+    description:
+      'Shadow AI overview for one tenant: which AI tools and apps CIPP can see, how risky its catalog ' +
+      "rates them, and whether they are sanctioned. Calls ListShadowAI, which matches CIPP's CACHED " +
+      'Intune detected apps (AI software on managed devices), Entra service principals and OAuth grants ' +
+      'against its curated AI catalog; only a 7-day sign-in lookup for matched apps is live (best effort: skipped without Entra P1, and limited to the first 15 matched apps, so activeUsersLast7Days and signInsLast7Days of 0 are not proof of no usage). Returns a ' +
+      'summary, counts by category and risk, topTools, detectedApps and consentedApps. If a cached ' +
+      'dataset has no rows (never synced, or a sync that returned nothing) the summary says so and a warning is added: empty lists then mean no data, not no AI. Whenever consentedApps is non-empty a warning also notes that zero sign-in counters do not establish zero activity. ' +
+      'By default per-device and per-user rows are dropped (counts stay); set detail=true to keep them. ' +
+      'allTenants is rejected. Read-only; needs the Tenant.AI.Read role in CIPP. ' +
+      'Marking a tool sanctioned (ExecShadowAISanction) is not exposed.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tenantFilter: {
+          type: 'string',
+          description: "Tenant domain name or ID. 'allTenants' is not supported.",
+        },
+        detail: {
+          type: 'boolean',
+          description:
+            'Keep managedDevices (per detected app) and applicationUsers (per consented app). ' +
+            'Defaults to false because both grow with the tenant.',
+        },
+      },
+      required: ['tenantFilter'],
+    },
+    annotations: {
+      title: 'Get Shadow AI overview',
+      readOnlyHint: true,
+      destructiveHint: false,
+    },
+  },
+  {
+    name: 'cipp_list_copilot_usage',
+    description:
+      'Microsoft 365 Copilot usage for one tenant, from CIPP ListCopilotUsage (Graph Copilot usage ' +
+      'reports). type=Adoption (default) gives enabled vs active users per product (Any App, Microsoft Teams, ' +
+      'Word, Excel, PowerPoint, Outlook, OneNote, Loop, Copilot Chat); type=Trend gives per-date ' +
+      "active/enabled user counts; type=UserDetail gives each user's last Copilot activity per app. " +
+      'period is a Graph period such as D28 (default) or D90; CIPP falls back between D28 and D30 automatically. ' +
+      'An empty result, or an Adoption report whose counts are all null, is reported with a warning and is not zero usage. allTenants is rejected. ' +
+      'Read-only; needs the Tenant.AI.Read role in CIPP. Copilot admin settings are not covered.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tenantFilter: {
+          type: 'string',
+          description: "Tenant domain name or ID. 'allTenants' is not supported.",
+        },
+        type: {
+          type: 'string',
+          enum: ['Adoption', 'Trend', 'UserDetail'],
+          description: 'Which report to read. Defaults to Adoption.',
+        },
+        period: {
+          type: 'string',
+          pattern: '^D\\d{1,3}$',
+          description: 'Graph report period, e.g. D7, D28 (default), D30, D90.',
+        },
+        limit: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 1000,
+          description:
+            'Maximum rows returned (default 100). Mostly matters for UserDetail, which has one row per licensed user.',
+        },
+      },
+      required: ['tenantFilter'],
+    },
+    annotations: {
+      title: 'List Copilot usage',
       readOnlyHint: true,
       destructiveHint: false,
     },
@@ -1300,7 +1493,13 @@ export const TOOL_CATEGORIES: Record<string, string[]> = {
     'cipp_list_user_groups',
     'cipp_list_user_signin_logs',
   ],
-  groups: ['cipp_list_groups', 'cipp_create_group'],
+  groups: [
+    'cipp_list_groups',
+    'cipp_create_group',
+    'cipp_list_group_members',
+    'cipp_add_group_member',
+    'cipp_remove_group_member',
+  ],
   mailboxes: [
     'cipp_list_mailboxes',
     'cipp_list_mailbox_permissions',
@@ -1316,6 +1515,7 @@ export const TOOL_CATEGORIES: Record<string, string[]> = {
     'cipp_list_secure_score_controls',
   ],
   applications: ['cipp_list_enterprise_apps'],
+  ai: ['cipp_get_shadow_ai', 'cipp_list_copilot_usage'],
   standards: [
     'cipp_list_standards',
     'cipp_run_standards_check',

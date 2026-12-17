@@ -3,7 +3,7 @@
 
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { McpError, ErrorCode } from '@modelcontextprotocol/sdk/types.js';
-import { CippService, OutOfOfficeInput } from '../services/cipp.service.js';
+import { CippService, CopilotUsageType, OutOfOfficeInput } from '../services/cipp.service.js';
 import { Logger } from '../utils/logger.js';
 import { TOOL_DEFINITIONS } from '../mcp/tool.definitions.js';
 
@@ -148,8 +148,12 @@ export class CippToolHandler {
         }
 
         case 'cipp_reset_password': {
-          const { tenantFilter, userId } = args as { tenantFilter: string; userId: string };
-          result = await this.cippService.resetPassword(tenantFilter, userId);
+          const { tenantFilter, userId, mustChange } = args as {
+            tenantFilter: string;
+            userId: string;
+            mustChange?: boolean;
+          };
+          result = await this.cippService.resetPassword(tenantFilter, userId, mustChange ?? false);
           break;
         }
 
@@ -242,6 +246,32 @@ export class CippToolHandler {
           if (mailEnabled !== undefined) groupData.mailEnabled = mailEnabled;
           if (mailNickname !== undefined) groupData.mailNickname = mailNickname;
           result = await this.cippService.createGroup(tenantFilter, groupData);
+          break;
+        }
+
+        case 'cipp_list_group_members': {
+          const { tenantFilter, groupId } = args as { tenantFilter: string; groupId: string };
+          result = await this.cippService.listGroupMembers(tenantFilter, groupId);
+          break;
+        }
+
+        case 'cipp_add_group_member': {
+          const { tenantFilter, groupId, members } = args as {
+            tenantFilter: string;
+            groupId: string;
+            members: string[];
+          };
+          result = await this.cippService.addGroupMembers(tenantFilter, groupId, members);
+          break;
+        }
+
+        case 'cipp_remove_group_member': {
+          const { tenantFilter, groupId, members } = args as {
+            tenantFilter: string;
+            groupId: string;
+            members: string[];
+          };
+          result = await this.cippService.removeGroupMembers(tenantFilter, groupId, members);
           break;
         }
 
@@ -350,6 +380,26 @@ export class CippToolHandler {
             includeBuiltIn?: boolean;
           };
           result = await this.cippService.listEnterpriseApps(tenantFilter, { includeBuiltIn });
+          break;
+        }
+
+        // -----------------------------------------------------------------------
+        // Shadow AI and Copilot usage
+        // -----------------------------------------------------------------------
+        case 'cipp_get_shadow_ai': {
+          const { tenantFilter, detail } = args as { tenantFilter: string; detail?: boolean };
+          result = await this.cippService.getShadowAi(tenantFilter, { detail });
+          break;
+        }
+
+        case 'cipp_list_copilot_usage': {
+          const { tenantFilter, type, period, limit } = args as {
+            tenantFilter: string;
+            type?: CopilotUsageType;
+            period?: string;
+            limit?: number;
+          };
+          result = await this.cippService.listCopilotUsage(tenantFilter, { type, period, limit });
           break;
         }
 

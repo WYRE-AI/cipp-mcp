@@ -4,11 +4,12 @@ MCP (Model Context Protocol) server for [CIPP](https://github.com/CyberDrain/CIP
 
 ## Features
 
-- **49 tools** across 12 categories
+- **54 tools** across 13 categories
 - Tenant, user, group, and mailbox management
 - Mailbox and online-archive size reporting, per tenant or per user
 - Per-user Entra ID sign-in logs (status, location, Conditional Access, MFA)
 - Security: Conditional Access policies, named locations, Microsoft Secure Score
+- AI: Shadow AI overview and Microsoft 365 Copilot usage
 - Standards & compliance: BPA, domain health, drift detection
 - License reporting (per-tenant and CSP-wide)
 - Alerts, audit logs, and scheduled tasks
@@ -152,10 +153,11 @@ Add to your `claude_desktop_config.json`:
 |---|---|
 | Tenants | list_tenants, get_tenant_details |
 | Users | list_users, create_user, edit_user, disable_user, reset_password, reset_mfa, revoke_sessions, offboard_user, bec_check, list_mfa_users, list_user_devices, list_user_groups, list_user_signin_logs |
-| Groups | list_groups, create_group |
+| Groups | list_groups, create_group, list_group_members, add_group_member, remove_group_member |
 | Mailboxes | list_mailboxes, list_mailbox_permissions, list_trusted_blocked_senders, list_mailbox_usage, get_mailbox_usage, set_out_of_office, set_email_forwarding |
 | Security | list_conditional_access_policies, list_named_locations, get_secure_score, list_secure_score_controls |
 | Applications | list_enterprise_apps |
+| AI | get_shadow_ai, list_copilot_usage |
 | Standards | list_standards, run_standards_check, list_standard_templates, get_tenant_drift, get_tenant_alignment, create_standard_template, delete_standard_template, list_bpa, list_domain_health |
 | Licenses | list_licenses, list_csp_licenses |
 | Alerts | list_audit_logs, list_alert_queue |
@@ -258,6 +260,65 @@ Secure Score page does, with `Endpoint` set to `security/secureScores` or
   The percentage of the tenant's own score is `currentScore / maxScore`, and
   it is omitted when the maximum is missing rather than reported as 0%.
 
+### Shadow AI and Copilot usage
+
+`get_shadow_ai` wraps CIPP's `ListShadowAI`: AI software on managed devices
+(Intune detected apps) and AI applications in Entra, matched against CIPP's AI
+catalog, with a risk rating, sanctioned status and 7-day sign-in usage.
+`list_copilot_usage` wraps `ListCopilotUsage`: `type` is `Adoption` (enabled vs
+active users per product, the default), `Trend` (per-date counts) or
+`UserDetail` (last activity per user per app), for a Graph `period` such as
+`D28` (default) or `D90`.
+
+- **Read-only, one tenant.** `allTenants` is rejected. Both endpoints need the
+  `Tenant.AI.Read` role on the CIPP API client. CIPP's sanction write
+  (`ExecShadowAISanction`) and Copilot settings are not exposed.
+- **Shadow AI reads CIPP's cache.** Only the sign-in lookup is live. If the
+  Intune or Entra cache has no rows (never synced, or a sync that returned
+  nothing), the response carries a warning: empty lists then mean no data, not no AI. Per-device and per-user rows are
+  dropped unless `detail=true`.
+- **Copilot reports can be empty without meaning zero usage.** A tenant with
+  no Copilot licences or report data, or missing `Reports.Read.All` via GDAP,
+  returns no rows, or an `Adoption` report whose counts are all null, and the
+  tool says so. CIPP falls back between `D28` and `D30` itself. `UserDetail`
+  returns at most `limit` rows (default 100, maximum 1000).
+
+### Group membership
+
+`list_group_members`, `add_group_member` and `remove_group_member` work for all
+four group types: Microsoft 365 groups, security groups, distribution lists and
+mail-enabled security groups. Graph can read the members of every type but can
+only *write* Microsoft 365 and plain security groups; CIPP's `ExecGroupMembers`
+looks the group up and sends distribution lists and mail-enabled security
+groups through Exchange Online (`Add-` / `Remove-DistributionGroupMember`),
+so the tools never need to be told the type. Every result reports the group's
+type.
+
+- **Address the group by object id** (from `list_groups`) **or by an exact
+  display name, mail address or mail nickname.** A name matching several
+  groups is refused with the candidates listed; one is never guessed.
+- **Members are UPNs, mail addresses or object ids**, up to 50 per call.
+- **A missing group is an error, not an empty list.** CIPP answers HTTP 200
+  with Graph's error object for an id that does not exist, which reads like an
+  empty group; the tools check for it.
+- **A partial result is reported as `partial`**, with the failed members and
+  CIPP's reason. When every member fails CIPP answers HTTP 500 and the tool
+  returns the reason as an error. Adding a current member or removing a
+  non-member is a failure in CIPP, not a no-op.
+- **Dynamic-membership groups are refused** before any write.
+- **A members read that does not come back is an error, not an empty list.**
+  If CIPP returns the group without a member list, the tool refuses rather than
+  report no members. (CIPP does not report a failed members sub-request on its
+  own, so an unusual permission failure there can still look empty: confirm a
+  surprising "no members" in the admin centre before acting on it.)
+- **`list_group_members` reads at most 999 members** (CIPP does not page) and
+  warns when a result is that large.
+- **Needs CIPP 10.9.0 or later** for add and remove (the `ExecGroupMembers`
+  endpoint) and the `Identity.Group.ReadWrite` role on the CIPP API client;
+  listing needs only `Identity.Group.Read`. An older CIPP gets a clear error and
+  nothing is changed.
+- Exchange-backed groups can take a few minutes to show a change everywhere.
+
 ### CIPP version compatibility
 
 Request bodies are shaped against CIPP's own `Invoke-*.ps1` handlers and are
@@ -353,4 +414,4 @@ Apache-2.0 — see [LICENSE](LICENSE)
 
 ## Contributing
 
-Issues and PRs welcome. This server is tracked against [wyre-technology/msp-claude-plugins#24](https://github.com/wyre-technology/msp-claude-plugins/issues/24).
+Issues and PRs welcome. This server is tracked against [WYRE-AI/msp-claude-plugins#24](https://github.com/WYRE-AI/msp-claude-plugins/issues/24).
