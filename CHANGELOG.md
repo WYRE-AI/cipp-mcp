@@ -148,7 +148,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   static `apiKey` wins.
 - Gateway-mode `/mcp` now accepts either `x-api-key` OR the OAuth header
   triple `(x-tenant-id + x-client-id + x-client-secret)`.
-
+- Release images are now signed with cosign keyless signing (Sigstore, GitHub OIDC), by digest. The release workflow pin moves to `WYRE-AI/reusable-workflows@4c8ca03`, and the caller grants `actions: read` where it was missing. See "Verifying the image" in the README.
 ## [0.2.0] - 2026-04-21
 
 ### Added

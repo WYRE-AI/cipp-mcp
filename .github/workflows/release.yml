@@ -16,13 +16,14 @@ on:
 jobs:
   release:
     permissions:
+      actions: read # security job: SARIF upload reads workflow-run metadata
       contents: write
       issues: write
       pull-requests: write
       packages: write
       id-token: write
       security-events: write
-    uses: WYRE-AI/reusable-workflows/.github/workflows/mcp-server-release.yml@fbc1e9864c3c591f0d76c46b1de750489614fe0b
+    uses: WYRE-AI/reusable-workflows/.github/workflows/mcp-server-release.yml@4c8ca0362e784d01f7ad262ecd09132f8484f0e1
     with:
       server-name: cipp-mcp
       image-name: ghcr.io/wyre-ai/cipp-mcp
