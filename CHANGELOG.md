@@ -33,8 +33,8 @@ Any consumer reading these tool results or calling these parameters must be upda
    `cipp_revoke_sessions` and `cipp_create_user` no longer return CIPP's raw response.
    They return a verification envelope, `{ status, verifiedBy, message, recheck, failures, submission }`.
    **Consumers must read `status` and treat only `confirmed` as done.** The previous
-   raw response is unchanged and still available at `submission`, so a consumer that
-   only needs the old payload can substitute `submission` for the whole result.
+   raw response is unchanged and still available at `submission`; consumers may use it
+   for the old payload while continuing to check `status`.
 2. **`cipp_reset_password` removed the `newPassword` parameter.** A call that still
    sends it is now rejected with an error rather than silently ignored. Consumers must
    drop the parameter and read CIPP's generated password out of `submission.Results`.

@@ -176,7 +176,7 @@ rather than CIPP's raw response:
 | `message`    | Human-facing summary; never claims success unless `confirmed`       |
 | `recheck`    | How to confirm by hand. `null` once confirmed                       |
 | `failures`   | Failure strings CIPP reported inside a nominally successful reply   |
-| `submission` | CIPP's raw acknowledgement, kept verbatim for auditing              |
+| `submission` | CIPP's raw acknowledgement for compatibility; it can contain credentials and must not be logged or stored without redaction |
 
 - **`confirmed`** — a readback proved the change is live in Microsoft, or CIPP
   completed the operation inline and reported no failure. Only this counts as
@@ -185,6 +185,10 @@ rather than CIPP's raw response:
   the verification budget (30s, polled every 3s). **Not a success, and not a
   proven failure.** Relay `recheck` rather than reporting the write as done.
 - **`failed`** — CIPP itself reported the operation did not work.
+
+`submission` is not a substitute for the verification status. It may contain
+credentials or other sensitive values, so do not log or store it without redaction.
+Always check `status` and treat only `confirmed` as complete.
 
 `disable_user` verifies `accountEnabled` is `false`; `reset_password` verifies
 `lastPasswordChangeDateTime` advanced past the account's own prior value;

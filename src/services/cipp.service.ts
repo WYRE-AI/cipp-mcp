@@ -132,7 +132,7 @@ const WRITE_VERIFY_INTERVAL_MS = 3_000;
 // in `Results`; an unanchored /fail/ would report a successful reset as failed
 // the moment a random string happened to contain those four letters.
 const CIPP_FAILURE_RE =
-  /\b(fail|error|could not|unable|not permitted|already exists|does not exist)/i;
+  /\b(?:fail(?:ed|ure|ures|ing)?|errors?|could not|unable|not permitted|already exists|does not exist)\b/i;
 
 /**
  * Normalise a CIPP `Results` payload — a string, an array, or absent — into
@@ -974,7 +974,7 @@ export class CippService {
    */
   private async verifyWrite(opts: {
     run: () => Promise<{ Results?: unknown } | undefined>;
-    readback?: () => Promise<boolean>;
+    readback?: (timeoutMs?: number) => Promise<boolean>;
     verifiedBy: string;
     confirmed: string;
     recheck: string;
@@ -996,6 +996,7 @@ export class CippService {
     const submission = await opts.run();
     const { results, failures } = interpretResults(submission?.Results);
     const hasFailures = failures.length > 0;
+    let readbackError: unknown;
 
     const envelope = (status: WriteStatus): VerifiedWrite => ({
       status,
@@ -1005,7 +1006,9 @@ export class CippService {
           ? opts.confirmed
           : status === 'failed'
             ? `CIPP reported this write failed: ${failures.join('; ')}. Do NOT report this to the caller as done.`
-            : `${opts.recheck} Do NOT report this to the caller as done.`,
+            : `${opts.recheck} Do NOT report this to the caller as done.${
+                readbackError === undefined ? '' : ` Latest readback error: ${readbackError instanceof Error ? readbackError.message : String(readbackError)}.`
+              }`,
       recheck: status === 'confirmed' ? null : opts.recheck,
       failures,
       submission,
@@ -1026,10 +1029,18 @@ export class CippService {
 
     // Always read back at least once, then poll until the deadline.
     for (;;) {
+      const remainingMs = deadline - Date.now();
+      if (remainingMs <= 0) {
+        return envelope(hasFailures ? 'failed' : 'pending');
+      }
       let confirmed = false;
       try {
-        confirmed = await opts.readback();
-      } catch {
+        confirmed = await opts.readback?.(remainingMs) ?? false;
+      } catch (error) {
+        readbackError = error;
+        if (!this.isTransientReadbackError(error)) {
+          throw error;
+        }
         // A failed READ is not a failed WRITE. Stay unconfirmed and keep polling.
       }
       if (confirmed) return envelope('confirmed');
@@ -1039,8 +1050,23 @@ export class CippService {
         // timeout, so this resolves to 'failed' rather than 'pending'.
         return envelope(hasFailures ? 'failed' : 'pending');
       }
-      await new Promise((resolve) => setTimeout(resolve, intervalMs));
+      const delayMs = Math.min(intervalMs, deadline - Date.now());
+      if (delayMs <= 0) {
+        return envelope(hasFailures ? 'failed' : 'pending');
+      }
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
     }
+  }
+
+  private isTransientReadbackError(error: unknown): boolean {
+    const status = (error as McpError & { status?: number }).status;
+    const message = error instanceof Error ? error.message : String(error);
+    const parsedStatus = Number(/HTTP (\d{3})/.exec(message)?.[1]);
+    const httpStatus = status ?? parsedStatus;
+    if (Number.isFinite(httpStatus)) {
+      return httpStatus === 408 || httpStatus === 429 || httpStatus >= 500;
+    }
+    return /network error|timeout|timed out|aborted/i.test(message);
   }
 
   // -------------------------------------------------------------------------
@@ -1121,7 +1147,8 @@ export class CippService {
    */
   async listUsers<T = unknown>(
     tenantFilter: string,
-    params?: { searchField?: string; searchValue?: string }
+    params?: { searchField?: string; searchValue?: string },
+    timeoutMs?: number
   ): Promise<T> {
     const field = params?.searchField;
     const value = params?.searchValue;
@@ -1146,7 +1173,7 @@ export class CippService {
           : `${field} eq '${escaped}'`;
     }
 
-    return this.request<T>('GET', 'ListUsers', query);
+    return this.request<T>('GET', 'ListUsers', query, undefined, timeoutMs);
   }
 
   /**
@@ -1203,11 +1230,11 @@ export class CippService {
           ...rest,
         }),
       verifiedBy: 'userPrincipalName present in ListUsers',
-      readback: async () => {
+      readback: async (timeoutMs?: number) => {
         const users = await this.listUsers<Array<{ userPrincipalName?: string }>>(tenantFilter, {
           searchField: 'userPrincipalName',
           searchValue: upn,
-        });
+        }, timeoutMs);
         return (Array.isArray(users) ? users : []).some(
           (u) => u?.userPrincipalName?.toLowerCase() === upn.toLowerCase()
         );
@@ -1285,12 +1312,16 @@ export class CippService {
    */
   private async readUserById<T = Record<string, unknown>>(
     tenantFilter: string,
-    id: string
+    id: string,
+    timeoutMs?: number
   ): Promise<T | undefined> {
-    const rows = await this.request<Array<Record<string, unknown>>>('GET', 'ListUsers', {
-      tenantFilter,
-      UserID: id,
-    });
+    const rows = await this.request<Array<Record<string, unknown>>>(
+      'GET',
+      'ListUsers',
+      { tenantFilter, UserID: id },
+      undefined,
+      timeoutMs
+    );
     return (Array.isArray(rows) ? (rows[0] as T | undefined) : undefined) ?? undefined;
   }
 
@@ -1384,8 +1415,8 @@ export class CippService {
           Enable: false,
         }),
       verifiedBy: 'accountEnabled',
-      readback: async () => {
-        const user = await this.readUserById<{ accountEnabled?: boolean }>(tenantFilter, id);
+      readback: async (timeoutMs?: number) => {
+        const user = await this.readUserById<{ accountEnabled?: boolean }>(tenantFilter, id, timeoutMs);
         return user?.accountEnabled === false;
       },
       confirmed: `Sign-in disabled for ${userPrincipalName} in ${tenantFilter} — confirmed by readback (accountEnabled=false).`,
@@ -1445,13 +1476,14 @@ export class CippService {
           MustChange: options?.mustChangeAtNextSignIn === true,
         }),
       verifiedBy: 'lastPasswordChangeDateTime',
-      readback: async () => {
+      readback: async (timeoutMs?: number) => {
         // No readable baseline means no advance can be proved. Staying
         // unconfirmed is the honest outcome; the recheck instruction covers it.
         if (baseline === undefined) return false;
         const after = await this.readUserById<{ lastPasswordChangeDateTime?: string }>(
           tenantFilter,
-          id
+          id,
+          timeoutMs
         );
         const changed = timestampOf(after?.lastPasswordChangeDateTime);
         return changed !== undefined && changed > baseline;

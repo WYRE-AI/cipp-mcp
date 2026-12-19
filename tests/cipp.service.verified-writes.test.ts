@@ -5,7 +5,7 @@
 
 import { CippService } from '../src/services/cipp.service.js';
 import { Logger } from '../src/utils/logger.js';
-import { bodyOf, jsonResponse, queryOf } from './helpers.js';
+import { bodyOf, errorResponse, jsonResponse, queryOf } from './helpers.js';
 
 const logger = new Logger('error');
 
@@ -258,11 +258,11 @@ describe('resetPassword verification', () => {
     expect(result.failures).toHaveLength(1);
   });
 
-  it('does not mistake a generated password containing "fail" for a failure', async () => {
+  it('does not mistake a generated password containing "FailSafe" for a failure', async () => {
     let reads = 0;
     mockCipp({
       writeEndpoint: 'ExecResetPass',
-      write: { Results: ['New password: Xfail7Quartz!'] },
+      write: { Results: ['New password: FailSafe7Quartz!'] },
       readback: () => ({
         id: OBJECT_ID,
         lastPasswordChangeDateTime:
@@ -274,6 +274,14 @@ describe('resetPassword verification', () => {
 
     expect(result.status).toBe('confirmed');
     expect(result.failures).toEqual([]);
+  });
+
+  it('surfaces a non-transient readback authorization error instead of returning pending', async () => {
+    global.fetch = jest.fn(() =>
+      Promise.resolve(errorResponse(401, JSON.stringify({ error: { message: 'Unauthorized' } })))
+    ) as unknown as typeof fetch;
+
+    await expect(svc.resetPassword('contoso.com', UPN)).rejects.toThrow(/HTTP 401/);
   });
 
   it('sends the resolved object id, the display name and the MustChange flag', async () => {
