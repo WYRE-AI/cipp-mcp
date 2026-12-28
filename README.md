@@ -154,7 +154,7 @@ Add to your `claude_desktop_config.json`:
 | Tenants | list_tenants, get_tenant_details |
 | Users | list_users, create_user, edit_user, disable_user, reset_password, reset_mfa, revoke_sessions, offboard_user, bec_check, list_mfa_users, list_user_devices, list_user_groups, list_user_signin_logs |
 | Groups | list_groups, create_group, list_group_members, add_group_member, remove_group_member |
-| Mailboxes | list_mailboxes, list_mailbox_permissions, list_trusted_blocked_senders, list_mailbox_usage, get_mailbox_usage, set_out_of_office, set_email_forwarding |
+| Mailboxes | list_mailboxes, list_message_trace, list_mailbox_permissions, list_trusted_blocked_senders, list_mailbox_usage, get_mailbox_usage, set_out_of_office, set_email_forwarding |
 | Security | list_conditional_access_policies, list_named_locations, get_secure_score, list_secure_score_controls |
 | Applications | list_enterprise_apps |
 | AI | get_shadow_ai, list_copilot_usage |
@@ -178,6 +178,16 @@ reference-property objects are not present" message), it is retried up to 4 atte
 (400, 401, 403) and other 5xx are not retried. If the user still isn't visible
 the error says "Tried N times" and, when the last attempt got an HTTP error,
 its status; wait a moment and retry.
+
+### Message trace
+
+`list_message_trace` searches Exchange Online delivery records for one tenant.
+Use `days` or pair `startDate` and `endDate` (ISO dates or Unix seconds) for a
+window of up to 10 days starting within the last 90 days. Without a window,
+`messageId` or `messageTraceId` searches go back up to 90 days in 10-day pages
+until a match. For delivery events, pass only `tenantFilter`, `traceDetail=true`,
+`messageTraceId` and one `recipient`. Check `Metadata.Source` and any `Note`
+for fallback to Get-MessageTraceV2, which alone applies the `fromIP` filter.
 
 ### Mailbox and archive sizes
 

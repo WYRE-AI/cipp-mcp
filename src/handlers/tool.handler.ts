@@ -3,7 +3,7 @@
 
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { McpError, ErrorCode } from '@modelcontextprotocol/sdk/types.js';
-import { CippService, CopilotUsageType, OutOfOfficeInput } from '../services/cipp.service.js';
+import { CippService, CopilotUsageType, MessageTraceOptions, OutOfOfficeInput } from '../services/cipp.service.js';
 import { Logger } from '../utils/logger.js';
 import { TOOL_DEFINITIONS } from '../mcp/tool.definitions.js';
 
@@ -281,6 +281,12 @@ export class CippToolHandler {
         case 'cipp_list_mailboxes': {
           const { tenantFilter, type } = args as { tenantFilter: string; type?: string };
           result = await this.cippService.listMailboxes(tenantFilter, { type });
+          break;
+        }
+
+        case 'cipp_list_message_trace': {
+          const { tenantFilter, ...options } = args;
+          result = await this.cippService.listMessageTrace(tenantFilter as string, options as MessageTraceOptions);
           break;
         }
 

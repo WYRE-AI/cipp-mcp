@@ -235,6 +235,34 @@ export interface MailboxUsageRow {
   archive: ArchiveSizeReport;
 }
 
+export interface MessageTraceOptions {
+  days?: number;
+  startDate?: string | number;
+  endDate?: string | number;
+  sender?: string | string[];
+  recipient?: string | string[];
+  status?: string | string[];
+  messageId?: string;
+  messageTraceId?: string;
+  fromIP?: string;
+  toIP?: string;
+  subject?: string;
+  subjectFilterType?: 'StartsWith' | 'Contains' | 'EndsWith';
+  traceDetail?: boolean;
+}
+
+function traceTimestamp(value: string | number, field: string): number {
+  const timestamp = /^\d+$/.test(String(value))
+    ? new Date(Number(value) * 1000).getTime()
+    : typeof value === 'string' && /^\d{4}-\d{2}-\d{2}(T|$)/.test(value)
+      ? Date.parse(value)
+      : NaN;
+  if (!Number.isFinite(timestamp)) {
+    throw new McpError(ErrorCode.InvalidParams, `${field} must be an ISO date or Unix seconds.`);
+  }
+  return timestamp;
+}
+
 /** Orderings `listMailboxUsage` can sort by, largest first. */
 const MAILBOX_USAGE_SORTS = ['mailboxSize', 'archiveSize', 'totalSize', 'percentOfQuota'] as const;
 export type MailboxUsageSort = (typeof MAILBOX_USAGE_SORTS)[number];
@@ -2623,6 +2651,69 @@ export class CippService {
     params?: { type?: string }
   ): Promise<T> {
     return this.request<T>('GET', 'ListMailboxes', { tenantFilter, ...params });
+  }
+
+  /** Invoke-ListMessageTrace reads only the POST body and uses ID for detail lookups. */
+  async listMessageTrace(tenantFilter: string, options: MessageTraceOptions = {}) {
+    if (!nonEmpty(tenantFilter)) {
+      throw new McpError(ErrorCode.InvalidParams, 'tenantFilter is required.');
+    }
+    assertSingleTenant(tenantFilter, 'cipp_list_message_trace');
+
+    const { traceDetail, messageTraceId, recipient, ...filters } = options;
+    const body: Record<string, unknown> = { tenantFilter, traceDetail, recipient };
+    if (traceDetail !== undefined && typeof traceDetail !== 'boolean') {
+      throw new McpError(ErrorCode.InvalidParams, 'traceDetail must be a boolean.');
+    }
+    if (traceDetail) {
+      if (!nonEmpty(messageTraceId) || !nonEmpty(recipient)) {
+        throw new McpError(ErrorCode.InvalidParams, 'traceDetail requires messageTraceId and a single recipient address.');
+      }
+      if (Object.values(filters).some(value => value !== undefined)) {
+        throw new McpError(ErrorCode.InvalidParams, 'traceDetail cannot be combined with search filters.');
+      }
+      body.ID = messageTraceId;
+    } else {
+      const { days, startDate, endDate, sender, status, messageId, fromIP, toIP, subject, subjectFilterType } = filters;
+      if (days !== undefined && (startDate !== undefined || endDate !== undefined)) {
+        throw new McpError(ErrorCode.InvalidParams, 'Do not combine days with startDate or endDate.');
+      }
+      if (days !== undefined && (!Number.isFinite(days) || days <= 0 || days > 10)) {
+        throw new McpError(ErrorCode.InvalidParams, 'days must be positive and the window cannot exceed 10 days.');
+      }
+      if (startDate !== undefined || endDate !== undefined) {
+        if (startDate === undefined || endDate === undefined) {
+          throw new McpError(ErrorCode.InvalidParams, 'Provide both startDate and endDate for a date range.');
+        }
+        const start = traceTimestamp(startDate, 'startDate');
+        const end = traceTimestamp(endDate, 'endDate');
+        const dayMs = 86_400_000;
+        if (end < start) {
+          throw new McpError(ErrorCode.InvalidParams, 'endDate cannot be before startDate.');
+        }
+        if (end - start > 10 * dayMs) {
+          throw new McpError(ErrorCode.InvalidParams, 'Message trace windows cannot exceed 10 days.');
+        }
+        if (Date.now() - start > 90 * dayMs) {
+          throw new McpError(ErrorCode.InvalidParams, 'startDate cannot be older than 90 days.');
+        }
+      }
+      Object.assign(body, {
+        days, startDate, endDate, sender, status, messageId, messageTraceId, fromIP, toIP, subject, subjectFilterType,
+      });
+    }
+
+    const response = await this.request<{
+      Results: unknown[];
+      Metadata?: { Source?: string; Note?: string; Returned?: number; TraceDetail?: boolean; Error?: string };
+    }>('POST', 'ListMessageTrace', undefined, body);
+    if (response?.Metadata?.Error !== undefined) {
+      throw new McpError(ErrorCode.InternalError, `ListMessageTrace failed: ${response.Metadata.Error}`);
+    }
+    if (!Array.isArray(response?.Results)) {
+      throw new McpError(ErrorCode.InternalError, `ListMessageTrace expected a Results array. Received ${JSON.stringify(response)}`);
+    }
+    return { Results: response.Results, Metadata: response.Metadata };
   }
 
   /**
