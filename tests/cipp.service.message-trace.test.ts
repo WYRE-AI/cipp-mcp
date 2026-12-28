@@ -67,7 +67,10 @@ describe('cipp_list_message_trace', () => {
   it('keeps upstream error bodies out of trace logs', async () => {
     const error = jest.spyOn(logger, 'error').mockImplementation(() => {});
     fetchMock.mockResolvedValue(errorResponse(500, recipient));
-    await expect(service.listMessageTrace(tenant, { recipient })).rejects.toThrow(recipient);
+    const result = service.listMessageTrace(tenant, { recipient });
+    await expect(result).rejects.toMatchObject({ status: 500, responseBody: recipient });
+    await expect(result).rejects.toThrow('HTTP 500');
+    await expect(result).rejects.not.toThrow(recipient);
     expect(JSON.stringify(error.mock.calls)).not.toContain(recipient);
   });
 
@@ -115,12 +118,23 @@ describe('cipp_list_message_trace', () => {
     expect(bodyOf(fetchMock, 'ListMessageTrace')).toEqual({ tenantFilter: tenant, ...options });
   });
 
+  it('accepts a leap day within the date window', async () => {
+    jest.spyOn(Date, 'now').mockReturnValue(Date.parse('2024-03-02T00:00:00Z'));
+    fetchMock.mockResolvedValue(jsonResponse({ Results: [] }));
+    await service.listMessageTrace(tenant, { startDate: '2024-02-29', endDate: '2024-03-01T00:00:00' });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
   it.each([
     [' ', {}, /tenantFilter/],
     ['AllTenants', {}, /allTenants/],
     [tenant, { days: 11 }, /10 days/],
     [tenant, { days: 1, endDate: now }, /combine/],
     [tenant, { startDate: now }, /both/],
+    [tenant, { startDate: '2026-11-31', endDate: '2026-12-01' }, /startDate is not a valid calendar date/],
+    [tenant, { startDate: '2026-02-28', endDate: '2026-02-29' }, /endDate is not a valid calendar date/],
+    [tenant, { startDate: '2026-02-28T24:00Z', endDate: '2026-03-01' }, /startDate is not a valid time/],
+    [tenant, { startDate: now + day, endDate: now + 2 * day }, /startDate cannot be in the future/],
     [tenant, { startDate: now - 11 * day, endDate: now }, /10 days/],
     [tenant, { startDate: String(now - 91 * day), endDate: now - 90 * day }, /90 days/],
     [tenant, { startDate: now, endDate: now - day }, /before/],
@@ -134,16 +148,27 @@ describe('cipp_list_message_trace', () => {
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
-  it.each([200, 500])('surfaces Metadata.Error on HTTP %i', async status => {
+  it('omits response text from JSON parsing errors', async () => {
+    fetchMock.mockResolvedValue(new Response(recipient));
+    const result = service.listMessageTrace(tenant);
+    await expect(result).rejects.toThrow('Failed to parse');
+    await expect(result).rejects.not.toThrow(recipient);
+  });
+
+  it.each([200, 500])('redacts Metadata.Error on HTTP %i', async status => {
     const payload = { Results: [], Metadata: { Error: 'Failed to retrieve message trace: access denied' } };
     fetchMock.mockResolvedValue(status === 200 ? jsonResponse(payload) : errorResponse(status, JSON.stringify(payload)));
-    await expect(service.listMessageTrace(tenant)).rejects.toThrow('access denied');
+    const result = service.listMessageTrace(tenant);
+    await expect(result).rejects.toThrow(status === 200 ? 'CIPP reported a message trace error' : 'HTTP 500');
+    await expect(result).rejects.not.toThrow('access denied');
   });
 
   it.each([{ Results: 'Trace unavailable' }, { Message: 'Trace unavailable' }])(
-    'rejects missing or malformed Results and includes the upstream message', async payload => {
+    'rejects missing or malformed Results without exposing the upstream message', async payload => {
       fetchMock.mockResolvedValue(jsonResponse(payload));
-      await expect(service.listMessageTrace(tenant)).rejects.toThrow('Trace unavailable');
+      const result = service.listMessageTrace(tenant);
+      await expect(result).rejects.toThrow('not in the expected shape');
+      await expect(result).rejects.not.toThrow('Trace unavailable');
     }
   );
 });

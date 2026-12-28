@@ -275,11 +275,27 @@ export interface MessageTraceOptions {
 }
 
 function traceTimestamp(value: string | number, field: string): number {
-  const timestamp = /^\d+$/.test(String(value))
-    ? new Date(Number(value) * 1000).getTime()
-    : typeof value === 'string' && /^\d{4}-\d{2}-\d{2}(T|$)/.test(value)
-      ? Date.parse(value)
-      : NaN;
+  let timestamp = NaN;
+  if (/^\d+$/.test(String(value))) {
+    timestamp = new Date(Number(value) * 1000).getTime();
+  } else if (typeof value === 'string') {
+    const date = /^(\d{4})-(\d{2})-(\d{2})(T|$)/.exec(value);
+    if (date) {
+      const year = Number(date[1]);
+      const month = Number(date[2]);
+      const day = Number(date[3]);
+      const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+      const daysInMonth = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+      if (month < 1 || month > 12 || day < 1 || day > daysInMonth[month - 1]) {
+        throw new McpError(ErrorCode.InvalidParams, `${field} is not a valid calendar date.`);
+      }
+      // Date.parse accepts 24:00 as midnight on the following day.
+      if (date[4] === 'T' && Number(value.slice(11, 13)) > 23) {
+        throw new McpError(ErrorCode.InvalidParams, `${field} is not a valid time.`);
+      }
+      timestamp = Date.parse(value);
+    }
+  }
   if (!Number.isFinite(timestamp)) {
     throw new McpError(ErrorCode.InvalidParams, `${field} must be an ISO date or Unix seconds.`);
   }
@@ -1509,7 +1525,9 @@ export class CippService {
         this.logger.error('CIPP API network error', { method, url: url.toString(), error: isMessageTrace ? undefined : message });
         throw new McpError(
           ErrorCode.InternalError,
-          `Network error communicating with CIPP API (${method} ${url.toString()}): ${message}`
+          isMessageTrace
+            ? `Network error communicating with CIPP API (${method} ${path}).`
+            : `Network error communicating with CIPP API (${method} ${url.toString()}): ${message}`
         );
       }
     };
@@ -1580,7 +1598,9 @@ export class CippService {
           : '';
       throw new CippHttpError(
         ErrorCode.InternalError,
-        `CIPP API returned HTTP ${response.status} for ${method} ${url.toString()}: ${responseBody}${fallbackNote}`,
+        isMessageTrace
+          ? `CIPP API returned HTTP ${response.status} for ${method} ${path}.`
+          : `CIPP API returned HTTP ${response.status} for ${method} ${url.toString()}: ${responseBody}${fallbackNote}`,
         response.status,
         responseBody
       );
@@ -1596,7 +1616,9 @@ export class CippService {
       this.logger.error('CIPP API network error reading response body', { method, url: url.toString(), error: isMessageTrace ? undefined : message });
       throw new McpError(
         ErrorCode.InternalError,
-        `Network error communicating with CIPP API (${method} ${url.toString()}): connection failed while reading the response: ${message}`
+        isMessageTrace
+          ? `Network error communicating with CIPP API (${method} ${path}).`
+          : `Network error communicating with CIPP API (${method} ${url.toString()}): connection failed while reading the response: ${message}`
       );
     }
     if (text.trim() === '') {
@@ -1611,7 +1633,9 @@ export class CippService {
       const message = err instanceof Error ? err.message : String(err);
       throw new McpError(
         ErrorCode.InternalError,
-        `Failed to parse CIPP API response as JSON (${method} ${url.toString()}): ${message}`
+        isMessageTrace
+          ? `Failed to parse CIPP API response as JSON (${method} ${path}).`
+          : `Failed to parse CIPP API response as JSON (${method} ${url.toString()}): ${message}`
       );
     }
   }
@@ -2725,7 +2749,11 @@ export class CippService {
         if (end - start > 10 * dayMs) {
           throw new McpError(ErrorCode.InvalidParams, 'Message trace windows cannot exceed 10 days.');
         }
-        if (Date.now() - start > 90 * dayMs) {
+        const now = Date.now();
+        if (start > now) {
+          throw new McpError(ErrorCode.InvalidParams, 'startDate cannot be in the future.');
+        }
+        if (now - start > 90 * dayMs) {
           throw new McpError(ErrorCode.InvalidParams, 'startDate cannot be older than 90 days.');
         }
       }
@@ -2739,10 +2767,10 @@ export class CippService {
       Metadata?: { Source?: string; Note?: string; Returned?: number; TraceDetail?: boolean; Error?: string };
     }>('POST', 'ListMessageTrace', undefined, body);
     if (response?.Metadata?.Error !== undefined) {
-      throw new McpError(ErrorCode.InternalError, `ListMessageTrace failed: ${response.Metadata.Error}`);
+      throw new McpError(ErrorCode.InternalError, 'CIPP reported a message trace error.');
     }
     if (!Array.isArray(response?.Results)) {
-      throw new McpError(ErrorCode.InternalError, `ListMessageTrace expected a Results array. Received ${JSON.stringify(response)}`);
+      throw new McpError(ErrorCode.InternalError, 'The message trace response was not in the expected shape.');
     }
     const matched = response.Results.length;
     const results = response.Results.slice(0, limit);
