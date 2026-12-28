@@ -217,7 +217,7 @@ Tool categories:
           isError: result.isError,
         };
       } catch (error) {
-        this.logger.error(`Failed to call tool ${request.params.name}:`, error);
+        this.logger.error(`Failed to call tool ${request.params.name}:`, request.params.name === 'cipp_list_message_trace' ? undefined : error);
         const message = error instanceof Error ? error.message : 'Unknown error';
         return {
           content: [{ type: 'text', text: message }],
@@ -384,7 +384,7 @@ Tool categories:
             );
             return { content: result.content, isError: result.isError };
           } catch (error) {
-            this.logger.error(`Failed to call tool ${request.params.name}:`, error);
+            this.logger.error(`Failed to call tool ${request.params.name}:`, request.params.name === 'cipp_list_message_trace' ? undefined : error);
             const message = error instanceof Error ? error.message : 'Unknown error';
             return {
               content: [{ type: 'text', text: message }],

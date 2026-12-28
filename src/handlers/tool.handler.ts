@@ -3,13 +3,30 @@
 
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { McpError, ErrorCode } from '@modelcontextprotocol/sdk/types.js';
-import { CippService, CopilotUsageType, OutOfOfficeInput } from '../services/cipp.service.js';
+import { CippService, CopilotUsageType, MessageTraceOptions, OutOfOfficeInput } from '../services/cipp.service.js';
 import { Logger } from '../utils/logger.js';
 import { TOOL_DEFINITIONS } from '../mcp/tool.definitions.js';
 
 export interface McpToolResult {
   content: Array<{ type: string; text: string }>;
   isError?: boolean;
+}
+
+function messageTraceLogMetadata(args: Record<string, unknown>) {
+  return {
+    hasSenderFilter: args.sender !== undefined,
+    hasRecipientFilter: args.recipient !== undefined,
+    hasSubjectFilter: args.subject !== undefined,
+    hasFromIPFilter: args.fromIP !== undefined,
+    hasToIPFilter: args.toIP !== undefined,
+    hasMessageId: args.messageId !== undefined,
+    hasMessageTraceId: args.messageTraceId !== undefined,
+    hasStatusFilter: args.status !== undefined,
+    traceDetail: args.traceDetail === true,
+    days: typeof args.days === 'number' ? args.days : undefined,
+    hasDateWindow: args.startDate !== undefined || args.endDate !== undefined,
+    limit: typeof args.limit === 'number' ? args.limit : undefined,
+  };
 }
 
 export class CippToolHandler {
@@ -35,7 +52,8 @@ export class CippToolHandler {
   }
 
   async handleToolCall(name: string, args: Record<string, unknown>): Promise<McpToolResult> {
-    this.logger.debug(`Dispatching tool call: ${name}`, { args });
+    const isMessageTrace = name === 'cipp_list_message_trace';
+    this.logger.debug(`Dispatching tool call: ${name}`, isMessageTrace ? messageTraceLogMetadata(args) : { args });
 
     try {
       let result: unknown;
@@ -281,6 +299,12 @@ export class CippToolHandler {
         case 'cipp_list_mailboxes': {
           const { tenantFilter, type } = args as { tenantFilter: string; type?: string };
           result = await this.cippService.listMailboxes(tenantFilter, { type });
+          break;
+        }
+
+        case 'cipp_list_message_trace': {
+          const { tenantFilter, ...options } = args;
+          result = await this.cippService.listMessageTrace(tenantFilter as string, options as MessageTraceOptions);
           break;
         }
 
@@ -572,7 +596,7 @@ export class CippToolHandler {
         throw error;
       }
       const message = error instanceof Error ? error.message : String(error);
-      this.logger.error(`Tool call failed: ${name}`, { error: message });
+      this.logger.error(`Tool call failed: ${name}`, isMessageTrace ? undefined : { error: message });
       throw new McpError(ErrorCode.InternalError, `Tool ${name} failed: ${message}`);
     }
   }

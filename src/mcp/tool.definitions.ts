@@ -40,6 +40,14 @@ const TENANT_FILTER_PROP = {
     "Tenant domain name or ID to scope the operation. Use 'allTenants' to target every managed tenant.",
 };
 
+const TRACE_FILTER = {
+  oneOf: [{ type: 'string' }, { type: 'array', items: { type: 'string' }, minItems: 1 }],
+};
+
+const TRACE_DATE = {
+  oneOf: [{ type: 'string' }, { type: 'integer' }],
+};
+
 const USER_ID_PROP = {
   type: 'string',
   description:
@@ -733,6 +741,50 @@ export const TOOL_DEFINITIONS: McpToolDefinition[] = [
           description:
             'Filter mailboxes by recipient type. Omit to return all mailbox types.',
         },
+      },
+      required: ['tenantFilter'],
+    },
+  },
+  {
+    name: 'cipp_list_message_trace',
+    description:
+      'Trace Exchange Online mail delivery for one tenant. This is a write-tier operation because upstream CIPP ' +
+      'ListMessageTrace may automatically provision the Transport Data Platform service principal if the tenant lacks it. ' +
+      'Use days or both startDate and endDate ' +
+      'for a window of up to 10 days starting within the last 90 days. Without a window, a messageId ' +
+      'or messageTraceId search checks up to 90 days in 10-day pages until a match. For delivery events, ' +
+      'set traceDetail=true with messageTraceId and one recipient, without search filters. ' +
+      'Both modes return Results (limit defaults to 100, maximum 1000) and Metadata including Source and any fallback Note. ' +
+      'matched counts rows received from CIPP before limiting. returned counts rows shown. If truncated is true, check warning.',
+    annotations: {
+      title: 'Message trace (may provision service principal)',
+      readOnlyHint: false,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: true,
+    },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tenantFilter: { type: 'string', description: 'One tenant domain or ID. allTenants is unsupported.' },
+        days: { type: 'number', exclusiveMinimum: 0, maximum: 10, description: 'Days back from now.' },
+        startDate: { ...TRACE_DATE, description: 'Range start as an ISO date string or Unix seconds.' },
+        endDate: { ...TRACE_DATE, description: 'Range end as an ISO date string or Unix seconds.' },
+        sender: { ...TRACE_FILTER, description: 'One or more sender addresses.' },
+        recipient: { ...TRACE_FILTER, description: 'Recipient addresses. Use a single string for detail mode.' },
+        status: { ...TRACE_FILTER, description: 'One or more delivery statuses, such as Delivered or Failed.' },
+        messageId: { type: 'string', description: 'Internet Message-ID header value.' },
+        messageTraceId: { type: 'string', description: 'MessageTraceId from a trace result. Required for details.' },
+        fromIP: { type: 'string', description: 'Sending IP address. Only Get-MessageTraceV2 applies this filter.' },
+        toIP: { type: 'string', description: 'Receiving IP address.' },
+        subject: { type: 'string', description: 'Text to match in the message subject.' },
+        subjectFilterType: {
+          type: 'string',
+          enum: ['StartsWith', 'Contains', 'EndsWith'],
+          description: 'Subject matching rule. Defaults to StartsWith.',
+        },
+        traceDetail: { type: 'boolean', description: 'Get delivery events for one trace and recipient.' },
+        limit: { type: 'integer', minimum: 1, maximum: 1000, default: 100, description: 'Maximum rows to return locally in either mode.' },
       },
       required: ['tenantFilter'],
     },
@@ -1502,6 +1554,7 @@ export const TOOL_CATEGORIES: Record<string, string[]> = {
   ],
   mailboxes: [
     'cipp_list_mailboxes',
+    'cipp_list_message_trace',
     'cipp_list_mailbox_permissions',
     'cipp_list_mailbox_usage',
     'cipp_get_mailbox_usage',
