@@ -182,12 +182,21 @@ its status; wait a moment and retry.
 ### Message trace
 
 `list_message_trace` searches Exchange Online delivery records for one tenant.
+This is a **write-tier operation** because upstream CIPP `ListMessageTrace`
+may automatically provision the Transport Data Platform service principal
+in tenants where it is missing. This tool cannot disable that side effect.
+
 Use `days` or pair `startDate` and `endDate` (ISO dates or Unix seconds) for a
 window of up to 10 days starting within the last 90 days. Without a window,
 `messageId` or `messageTraceId` searches go back up to 90 days in 10-day pages
-until a match. For delivery events, pass only `tenantFilter`, `traceDetail=true`,
-`messageTraceId` and one `recipient`. Check `Metadata.Source` and any `Note`
+until a match. For delivery events, set `traceDetail=true` with `messageTraceId`
+and one `recipient` string and omit search filters. Check `Metadata.Source` and any `Note`
 for fallback to Get-MessageTraceV2, which alone applies the `fromIP` filter.
+
+In either mode, `limit` caps `Results` locally (default 100, maximum 1000).
+`matched` counts rows CIPP returned before the cap, and `returned` counts
+rows in `Results`. When `truncated` is true, `warning` explains how to see more.
+The original `Metadata` is preserved.
 
 ### Mailbox and archive sizes
 

@@ -748,13 +748,17 @@ export const TOOL_DEFINITIONS: McpToolDefinition[] = [
   {
     name: 'cipp_list_message_trace',
     description:
-      'Trace Exchange Online mail delivery for one tenant. Use days or both startDate and endDate ' +
+      'Trace Exchange Online mail delivery for one tenant. This is a write-tier operation because upstream CIPP ' +
+      'ListMessageTrace may automatically provision the Transport Data Platform service principal if the tenant lacks it. ' +
+      'Use days or both startDate and endDate ' +
       'for a window of up to 10 days starting within the last 90 days. Without a window, a messageId ' +
       'or messageTraceId search checks up to 90 days in 10-day pages until a match. For delivery events, ' +
-      'set traceDetail=true and supply only tenantFilter, messageTraceId and one recipient. ' +
-      'Returns Results and Metadata, including Source and any fallback Note.',
+      'set traceDetail=true with messageTraceId and one recipient, without search filters. ' +
+      'Both modes return Results (limit defaults to 100, maximum 1000) and Metadata including Source and any fallback Note. ' +
+      'matched counts rows received from CIPP before limiting. returned counts rows shown. If truncated is true, check warning.',
     annotations: {
-      readOnlyHint: true,
+      title: 'Message trace (may provision service principal)',
+      readOnlyHint: false,
       destructiveHint: false,
       idempotentHint: true,
       openWorldHint: true,
@@ -780,6 +784,7 @@ export const TOOL_DEFINITIONS: McpToolDefinition[] = [
           description: 'Subject matching rule. Defaults to StartsWith.',
         },
         traceDetail: { type: 'boolean', description: 'Get delivery events for one trace and recipient.' },
+        limit: { type: 'integer', minimum: 1, maximum: 1000, default: 100, description: 'Maximum rows to return locally in either mode.' },
       },
       required: ['tenantFilter'],
     },

@@ -12,6 +12,23 @@ export interface McpToolResult {
   isError?: boolean;
 }
 
+function messageTraceLogMetadata(args: Record<string, unknown>) {
+  return {
+    hasSenderFilter: args.sender !== undefined,
+    hasRecipientFilter: args.recipient !== undefined,
+    hasSubjectFilter: args.subject !== undefined,
+    hasFromIPFilter: args.fromIP !== undefined,
+    hasToIPFilter: args.toIP !== undefined,
+    hasMessageId: args.messageId !== undefined,
+    hasMessageTraceId: args.messageTraceId !== undefined,
+    hasStatusFilter: args.status !== undefined,
+    traceDetail: args.traceDetail === true,
+    days: typeof args.days === 'number' ? args.days : undefined,
+    hasDateWindow: args.startDate !== undefined || args.endDate !== undefined,
+    limit: typeof args.limit === 'number' ? args.limit : undefined,
+  };
+}
+
 export class CippToolHandler {
   private cippService: CippService;
   private logger: Logger;
@@ -35,7 +52,8 @@ export class CippToolHandler {
   }
 
   async handleToolCall(name: string, args: Record<string, unknown>): Promise<McpToolResult> {
-    this.logger.debug(`Dispatching tool call: ${name}`, { args });
+    const isMessageTrace = name === 'cipp_list_message_trace';
+    this.logger.debug(`Dispatching tool call: ${name}`, isMessageTrace ? messageTraceLogMetadata(args) : { args });
 
     try {
       let result: unknown;
@@ -578,7 +596,7 @@ export class CippToolHandler {
         throw error;
       }
       const message = error instanceof Error ? error.message : String(error);
-      this.logger.error(`Tool call failed: ${name}`, { error: message });
+      this.logger.error(`Tool call failed: ${name}`, isMessageTrace ? undefined : { error: message });
       throw new McpError(ErrorCode.InternalError, `Tool ${name} failed: ${message}`);
     }
   }

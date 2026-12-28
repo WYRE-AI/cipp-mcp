@@ -235,20 +235,43 @@ export interface MailboxUsageRow {
   archive: ArchiveSizeReport;
 }
 
+const TRACE_DEFAULT_LIMIT = 100;
+const TRACE_MAX_LIMIT = 1000;
+
+/**
+ * Search message traces by default. Use either days or a startDate/endDate pair.
+ * Detail mode requires messageTraceId and a single recipient string, excludes
+ * all search filters, and accepts the same local row limit as search mode.
+ */
 export interface MessageTraceOptions {
+  /** Search the last N days (positive, at most 10). Incompatible with explicit dates. */
   days?: number;
+  /** Search start as an ISO date string or Unix seconds, at most 90 days ago. Requires endDate. */
   startDate?: string | number;
+  /** Search end as an ISO date string or Unix seconds, within 10 days of the required startDate. */
   endDate?: string | number;
+  /** Search for one or more sender addresses. */
   sender?: string | string[];
+  /** One or more recipient addresses for search, or one required address string for details. */
   recipient?: string | string[];
+  /** Search for one or more delivery statuses. */
   status?: string | string[];
+  /** Search by the Internet Message-ID header. */
   messageId?: string;
+  /** Optional trace identifier for search, required for details. */
   messageTraceId?: string;
+  /** Sending IP search filter, applied only by Get-MessageTraceV2. */
   fromIP?: string;
+  /** Receiving IP search filter. */
   toIP?: string;
+  /** Text to match in the subject during search. */
   subject?: string;
+  /** Subject search rule. Defaults to StartsWith. */
   subjectFilterType?: 'StartsWith' | 'Contains' | 'EndsWith';
+  /** Set true to retrieve delivery events for a trace and recipient instead of searching. */
   traceDetail?: boolean;
+  /** Local row cap for either mode. Integer from 1 to 1000, default 100. */
+  limit?: number;
 }
 
 function traceTimestamp(value: string | number, field: string): number {
@@ -1471,6 +1494,8 @@ export class CippService {
       requestInit.signal = AbortSignal.timeout(timeoutMs);
     }
 
+    // Trace errors can echo message identifiers, addresses and other search fields.
+    const isMessageTrace = path === 'ListMessageTrace';
     const send = async (bearer: string): Promise<Response> => {
       const headers: Record<string, string> = {
         Authorization: `Bearer ${bearer}`,
@@ -1481,7 +1506,7 @@ export class CippService {
         return await fetch(url.toString(), { ...requestInit, headers });
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
-        this.logger.error('CIPP API network error', { method, url: url.toString(), error: message });
+        this.logger.error('CIPP API network error', { method, url: url.toString(), error: isMessageTrace ? undefined : message });
         throw new McpError(
           ErrorCode.InternalError,
           `Network error communicating with CIPP API (${method} ${url.toString()}): ${message}`
@@ -1547,7 +1572,7 @@ export class CippService {
         method,
         url: url.toString(),
         status: response.status,
-        body: responseBody,
+        body: isMessageTrace ? undefined : responseBody,
       });
       const fallbackNote =
         retriedAlternate && response.status === 401
@@ -1568,7 +1593,7 @@ export class CippService {
       // The connection can drop after the status line, with the request already
       // applied upstream. Same class and prefix as a failed send.
       const message = err instanceof Error ? err.message : String(err);
-      this.logger.error('CIPP API network error reading response body', { method, url: url.toString(), error: message });
+      this.logger.error('CIPP API network error reading response body', { method, url: url.toString(), error: isMessageTrace ? undefined : message });
       throw new McpError(
         ErrorCode.InternalError,
         `Network error communicating with CIPP API (${method} ${url.toString()}): connection failed while reading the response: ${message}`
@@ -2660,7 +2685,13 @@ export class CippService {
     }
     assertSingleTenant(tenantFilter, 'cipp_list_message_trace');
 
-    const { traceDetail, messageTraceId, recipient, ...filters } = options;
+    const { limit = TRACE_DEFAULT_LIMIT, traceDetail, messageTraceId, recipient, ...filters } = options;
+    if (!Number.isInteger(limit) || limit < 1 || limit > TRACE_MAX_LIMIT) {
+      throw new McpError(
+        ErrorCode.InvalidParams,
+        `limit must be an integer between 1 and ${TRACE_MAX_LIMIT}; got ${String(limit)}.`
+      );
+    }
     const body: Record<string, unknown> = { tenantFilter, traceDetail, recipient };
     if (traceDetail !== undefined && typeof traceDetail !== 'boolean') {
       throw new McpError(ErrorCode.InvalidParams, 'traceDetail must be a boolean.');
@@ -2713,7 +2744,19 @@ export class CippService {
     if (!Array.isArray(response?.Results)) {
       throw new McpError(ErrorCode.InternalError, `ListMessageTrace expected a Results array. Received ${JSON.stringify(response)}`);
     }
-    return { Results: response.Results, Metadata: response.Metadata };
+    const matched = response.Results.length;
+    const results = response.Results.slice(0, limit);
+    const truncated = matched > limit;
+    return {
+      Results: results,
+      Metadata: response.Metadata,
+      matched,
+      returned: results.length,
+      truncated,
+      ...(truncated && {
+        warning: `Returned ${limit} of ${matched} rows. Raise limit (maximum ${TRACE_MAX_LIMIT}) or narrow the window or filters to see more.`,
+      }),
+    };
   }
 
   /**
