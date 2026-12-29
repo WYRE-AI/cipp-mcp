@@ -138,7 +138,11 @@ export const TOOL_DEFINITIONS: McpToolDefinition[] = [
       '⚠ HIGH-IMPACT. Creates a new user account in the tenant, which grants ' +
       'directory presence and may include initial credentials and license/role ' +
       'eligibility. Reversible by deleting or disabling the user. ' +
-      'Confirm with the user before invoking.',
+      'Confirm with the user before invoking. Can also assign licenses, groups, a manager, ' +
+      'aliases and shared access, now or at scheduledTime. ' +
+      'The response can contain the new password (or a PWPush link): treat it as a secret. ' +
+      'status "partial" means the account EXISTS but the steps in failures did not happen; fix those, ' +
+      'never create the user again. "scheduled_unconfirmed" must be verified with cipp_list_scheduled_items.',
     annotations: {
       title: 'Create user (high-impact)',
       readOnlyHint: false,
@@ -163,7 +167,8 @@ export const TOOL_DEFINITIONS: McpToolDefinition[] = [
         password: {
           type: 'string',
           description:
-            'Initial password for the account. Should meet the tenant password complexity policy.',
+            'Initial password for the account. Should meet the tenant password complexity policy. ' +
+            'Omit it to have CIPP generate one. Not allowed with scheduledTime.',
         },
         givenName: {
           type: 'string',
@@ -186,8 +191,67 @@ export const TOOL_DEFINITIONS: McpToolDefinition[] = [
           description:
             "Two-letter ISO 3166-1 alpha-2 country code representing the user's location (e.g. 'US', 'GB').",
         },
+        licenses: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'License SKU ids (GUIDs) to assign, from cipp_list_licenses. Requires usageLocation.',
+        },
+        usageLocation: {
+          type: 'string',
+          description: 'Two-letter country code where the licenses are used (e.g. US).',
+        },
+        mustChangePassword: {
+          type: 'boolean',
+          description: 'Require a new password at first sign-in. Defaults to true when CIPP generates the password.',
+        },
+        managerId: {
+          type: 'string',
+          description: 'UPN or object id of the manager.',
+        },
+        copyGroupsFrom: {
+          type: 'string',
+          description: 'UPN or object id of an existing user whose groups are copied. Dynamic, on-premises-synced and public groups are left out and listed in skipped.',
+        },
+        groupIds: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Object ids (GUIDs) of groups to add the user to, from cipp_list_groups.',
+        },
+        aliases: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Additional email addresses for the mailbox.',
+        },
+        sharedMailboxes: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Addresses of shared mailboxes to grant Full Access to. CIPP grants this about 15 minutes after creation.',
+        },
+        sharedCalendars: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Addresses of shared mailboxes whose calendar the user can edit. CIPP grants this about 15 minutes after creation.',
+        },
+        sharePointSites: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Full URLs of SharePoint sites to add the user to. CIPP grants this about 15 minutes after creation.',
+        },
+        sharePointSiteRole: {
+          type: 'string',
+          enum: ['Owners', 'Members', 'Visitors'],
+          description: 'Role on every site in sharePointSites. Defaults to Members.',
+        },
+        mobilePhone: {
+          type: 'string',
+          description: 'Mobile phone number.',
+        },
+        scheduledTime: {
+          type: 'string',
+          description: 'When to create the account: ISO 8601 with a timezone (e.g. 2026-06-01T09:00:00Z) or Unix epoch seconds. Omit to create it now.',
+        },
       },
-      required: ['tenantFilter', 'displayName', 'userPrincipalName', 'password'],
+      required: ['tenantFilter', 'displayName', 'userPrincipalName'],
     },
   },
   {

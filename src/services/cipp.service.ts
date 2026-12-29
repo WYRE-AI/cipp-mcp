@@ -146,6 +146,47 @@ function toUnixSeconds(value: string, field: string): number {
   return Math.floor(ms / 1000);
 }
 
+/** ISO 8601 date and time with an explicit `Z` or numeric offset. */
+const ISO_WITH_OFFSET_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:?\d{2})$/i;
+
+/** 2200-01-01. An "epoch seconds" value beyond this is really milliseconds. */
+const MAX_SCHEDULE_EPOCH = 7_258_118_400;
+
+/**
+ * Parse the start time of a scheduled onboarding or offboarding.
+ *
+ * Stricter than {@link toUnixSeconds}, because CIPP runs an overdue task
+ * straight away: a time in the past means "now", and one without a timezone
+ * would be read in this server's timezone rather than the caller's.
+ *
+ * @param value - ISO 8601 datetime with a timezone, or Unix epoch seconds.
+ * @returns Unix epoch seconds.
+ */
+export function parseFutureTime(value: string): number {
+  const trimmed = String(value).trim();
+  if (!/^\d+$/.test(trimmed) && !ISO_WITH_OFFSET_RE.test(trimmed)) {
+    throw new McpError(
+      ErrorCode.InvalidParams,
+      `scheduledTime must be an ISO 8601 datetime with a timezone (e.g. "2026-06-01T09:00:00Z" or ` +
+        `"2026-06-01T09:00:00-05:00") or Unix epoch seconds; got "${value}".`
+    );
+  }
+  const epoch = toUnixSeconds(trimmed, 'scheduledTime');
+  if (epoch > MAX_SCHEDULE_EPOCH) {
+    throw new McpError(
+      ErrorCode.InvalidParams,
+      `scheduledTime "${value}" is too far ahead. An epoch value must be in seconds, not milliseconds.`
+    );
+  }
+  if (epoch <= Date.now() / 1000) {
+    throw new McpError(
+      ErrorCode.InvalidParams,
+      `scheduledTime "${value}" is in the past; CIPP would run it immediately. Omit it to run now.`
+    );
+  }
+  return epoch;
+}
+
 /** True when `value` is a string carrying something other than whitespace. */
 function nonEmpty(value: unknown): value is string {
   return typeof value === 'string' && value.trim() !== '';
@@ -188,6 +229,116 @@ export interface OutOfOfficeInput {
   autoDeclineFutureRequestsWhenOOF?: boolean;
   declineEventsForScheduledOOF?: boolean;
   declineMeetingMessage?: string;
+}
+
+/** SharePoint role groups `Set-CIPPSharePointSiteMember` accepts. */
+const SHAREPOINT_SITE_ROLES = ['Owners', 'Members', 'Visitors'] as const;
+
+/** Optional onboarding steps accepted by {@link CippService.createUser}. */
+export interface OnboardingOptions {
+  /** License SKU ids (GUIDs). */
+  licenses?: string[];
+  /** Two-letter country code. Required with `licenses`. */
+  usageLocation?: string;
+  mustChangePassword?: boolean;
+  /** UPN or object id. */
+  managerId?: string;
+  /** UPN or object id of the user whose groups are copied. */
+  copyGroupsFrom?: string;
+  /** Group object ids. */
+  groupIds?: string[];
+  aliases?: string[];
+  sharedMailboxes?: string[];
+  sharedCalendars?: string[];
+  /** Site URLs, as ListSites reports them. */
+  sharePointSites?: string[];
+  sharePointSiteRole?: (typeof SHAREPOINT_SITE_ROLES)[number];
+  mobilePhone?: string;
+  /** ISO 8601 with a timezone, or Unix epoch seconds. */
+  scheduledTime?: string;
+}
+
+/** CIPP's own `AddUser` response, plus what it amounts to. */
+export interface CreateUserResult extends Record<string, unknown> {
+  status: 'created' | 'partial' | 'scheduled_unconfirmed' | 'failed' | 'unconfirmed';
+  userPrincipalName: string;
+  /** Requested steps CIPP reported as not done. */
+  failures: string[];
+  /** Groups CIPP deliberately left out of a group copy, with its reason. */
+  skipped: string[];
+  message: string;
+}
+
+/** A validated `AddUser` request, ready to send. */
+interface PreparedCreateUser {
+  userPrincipalName: string;
+  scheduledFor?: string;
+  body: Record<string, unknown>;
+}
+
+/**
+ * Read an optional list of strings, refusing anything else. A model that
+ * passes a bare string would otherwise be iterated one character at a time.
+ */
+function optionalStringList(
+  value: unknown,
+  field: string,
+  isValid?: (v: string) => boolean,
+  expected = ''
+): string[] {
+  if (value === undefined || value === null) return [];
+  if (!Array.isArray(value) || !value.every(nonEmpty)) {
+    throw new McpError(ErrorCode.InvalidParams, `${field} must be an array of non-empty strings.`);
+  }
+  const list = value.map((v) => v.trim());
+  const bad = isValid ? list.find((v) => !isValid(v)) : undefined;
+  if (bad !== undefined) {
+    throw new McpError(ErrorCode.InvalidParams, `${field} must contain ${expected}; got "${bad}".`);
+  }
+  return list;
+}
+
+/** The line that says the account itself was created. */
+const USER_CREATED_RE = /created new user|user has been created/i;
+/** Openings of the lines `New-CIPPUserTask` writes for a step that worked. */
+const ONBOARDING_SUCCESS_RE = /^(success|created|added|scheduled|set )/i;
+/** A requested mailbox or calendar grant that CIPP refused. */
+const ONBOARDING_REFUSED_RE = /^skipped (mailbox|calendar) access/i;
+
+/**
+ * Pick out the onboarding steps that did not happen.
+ *
+ * {@link interpretResults} is too blunt here: the lines embed names, UPNs and
+ * the new password, any of which can contain "error" or "fail". Entries with a
+ * `copyField` are the username and password, so they are never inspected or
+ * copied into `failures`.
+ */
+function onboardingFailures(raw: unknown, skipped: string[]): string[] {
+  const entries = Array.isArray(raw) ? raw : raw === undefined || raw === null ? [] : [raw];
+  const failures: string[] = [];
+  for (const entry of entries) {
+    let text: string;
+    let failed = false;
+    if (typeof entry === 'string') {
+      text = entry;
+    } else if (typeof entry === 'object' && entry !== null) {
+      const row = entry as Record<string, unknown>;
+      if ('copyField' in row) continue;
+      text = typeof row.resultText === 'string' ? row.resultText : JSON.stringify(row);
+      failed = row.state === 'error';
+    } else {
+      continue;
+    }
+    if (/^(username|password):/i.test(text) || skipped.includes(text)) continue;
+    if (
+      failed ||
+      ONBOARDING_REFUSED_RE.test(text) ||
+      (!ONBOARDING_SUCCESS_RE.test(text) && CIPP_FAILURE_RE.test(text))
+    ) {
+      failures.push(text);
+    }
+  }
+  return failures;
 }
 
 /** Arguments accepted by {@link CippService.addScheduledItem}. */
@@ -1297,6 +1448,23 @@ function isUserNotFoundYet(err: unknown): err is CippHttpError {
 // ---------------------------------------------------------------------------
 
 /** GUID shape `Resolve-CIPPDirectoryId` and Graph treat as an object id. */
+/**
+ * `New-CIPPUserTask` copies groups and sets the manager outside any try/catch,
+ * after the account exists, so an `AddUser` 5xx or a dropped connection does
+ * not mean nothing was created. Only its "Failed to create user" does.
+ */
+function withAccountMayExistWarning(err: unknown, userPrincipalName: string): unknown {
+  if (!(err instanceof McpError)) return err;
+  const crashed =
+    err instanceof CippHttpError && err.status >= 500 && !/failed to create user/i.test(err.responseBody);
+  const dropped = !(err instanceof CippHttpError) && err.message.includes('Network error communicating with CIPP API');
+  if (!crashed && !dropped) return err;
+  return new McpError(
+    ErrorCode.InternalError,
+    `${err.message} The account ${userPrincipalName} may already exist: look it up before trying again.`
+  );
+}
+
 const GUID_RE = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 
 /** The four group kinds CIPP's `Get-CIPPGroupType` distinguishes. */
@@ -1778,13 +1946,78 @@ export class CippService {
    * Split the UPN here so callers keep one natural `userPrincipalName`
    * argument.
    *
-   * @param tenantFilter - Tenant domain or identifier.
+   * Every option is a field `Invoke-AddUser`, `New-CIPPUser` or
+   * `New-CIPPUserTask` reads. Upstream answers HTTP 200 even when a step after
+   * account creation failed, so the outcome is read from `Results`. When a
+   * later step crashes instead, it answers 500 with the account already
+   * created; the error says so.
+   *
+   * @param tenantFilter - Tenant domain or identifier. `allTenants` is refused.
    * @param userData     - User properties to set (displayName, UPN, password, etc.).
+   * @param options      - Optional onboarding steps and start time.
    */
-  async createUser<T = unknown>(
+  async createUser(
     tenantFilter: string,
-    userData: Record<string, unknown>
-  ): Promise<T> {
+    userData: Record<string, unknown>,
+    options: OnboardingOptions = {}
+  ): Promise<CreateUserResult> {
+    const { userPrincipalName, scheduledFor, body } = await this.prepareCreateUser(
+      tenantFilter,
+      userData,
+      options
+    );
+
+    let response: Record<string, unknown> | undefined;
+    try {
+      const raw = await this.request<unknown>('POST', 'AddUser', undefined, body);
+      response =
+        typeof raw === 'object' && raw !== null && !Array.isArray(raw)
+          ? (raw as Record<string, unknown>)
+          : { Results: raw };
+    } catch (err) {
+      throw scheduledFor === undefined ? withAccountMayExistWarning(err, userPrincipalName) : err;
+    }
+
+    const copyFrom = response.CopyFrom as { Skipped?: unknown } | null | undefined;
+    const skipped = interpretResults(copyFrom?.Skipped).results;
+    const failures = onboardingFailures(response.Results, skipped);
+    const confirmed = interpretResults(response.Results).results.some((r) => USER_CREATED_RE.test(r));
+
+    let status: CreateUserResult['status'];
+    let message: string;
+    if (scheduledFor !== undefined && failures.length === 0) {
+      status = 'scheduled_unconfirmed';
+      message =
+        `CIPP was asked to create ${userPrincipalName} at ${scheduledFor}. It reports success even when its ` +
+        `scheduler rejected the task (for example, as a duplicate), so confirm that "New user creation: ` +
+        `${userPrincipalName}" is in cipp_list_scheduled_items before reporting it as scheduled. CIPP hides the ` +
+        `generated password in the saved task result; after the account is created, use cipp_reset_password to get one.`;
+    } else if (failures.length > 0 && confirmed) {
+      status = 'partial';
+      message =
+        `The account ${userPrincipalName} exists, but ${failures.length} step(s) failed. Do NOT create the user ` +
+        `again; fix these instead: ${failures.join(' | ')}`;
+    } else if (failures.length > 0) {
+      status = 'failed';
+      message = `CIPP returned HTTP 200 but did not create ${userPrincipalName}: ${failures.join(' | ')}`;
+    } else if (confirmed) {
+      status = 'created';
+      message = `User ${userPrincipalName} created in ${tenantFilter}.`;
+    } else {
+      status = 'unconfirmed';
+      message =
+        `CIPP returned HTTP 200 without saying whether ${userPrincipalName} was created. Look the user up before retrying.`;
+    }
+
+    return { ...response, status, userPrincipalName, failures, skipped, message };
+  }
+
+  /** Validate a create request and resolve everything it refers to. Changes nothing. */
+  private async prepareCreateUser(
+    tenantFilter: string,
+    userData: Record<string, unknown>,
+    options: OnboardingOptions
+  ): Promise<PreparedCreateUser> {
     const { userPrincipalName, ...rest } = userData;
 
     if (typeof userPrincipalName !== 'string' || !userPrincipalName.includes('@')) {
@@ -1807,11 +2040,140 @@ export class CippService {
       );
     }
 
-    return this.request<T>('POST', 'AddUser', undefined, {
-      tenantFilter,
-      username,
-      Domain: domain,
-      ...rest,
+    if (tenantFilter.trim().toLowerCase() === 'alltenants') {
+      throw new McpError(
+        ErrorCode.InvalidParams,
+        'A user is created in one tenant; allTenants is not supported. Name the tenant domain or ID.'
+      );
+    }
+
+    const isGuid = (v: string) => GUID_RE.test(v);
+    const isAddress = (v: string) => /^[^\s@]+@[^\s@]+$/.test(v);
+    const licenses = optionalStringList(options.licenses, 'licenses', isGuid, 'license SKU ids (GUIDs, see cipp_list_licenses)');
+    const groupIds = optionalStringList(options.groupIds, 'groupIds', isGuid, 'group object ids (GUIDs, see cipp_list_groups)');
+    const aliases = optionalStringList(options.aliases, 'aliases', isAddress, 'full email addresses');
+    const sharedMailboxes = optionalStringList(options.sharedMailboxes, 'sharedMailboxes', isAddress, 'mailbox addresses');
+    const sharedCalendars = optionalStringList(options.sharedCalendars, 'sharedCalendars', isAddress, 'mailbox addresses');
+    const sharePointSites = optionalStringList(options.sharePointSites, 'sharePointSites');
+
+    // Without one, Set-CIPPUserLicense quietly falls back to CIPP's default country.
+    if (licenses.length > 0 && !nonEmpty(options.usageLocation)) {
+      throw new McpError(
+        ErrorCode.InvalidParams,
+        'licenses requires usageLocation (a two-letter country code such as "US"): Microsoft 365 licenses are assigned per country.'
+      );
+    }
+    if (options.sharePointSiteRole !== undefined) {
+      if (sharePointSites.length === 0) {
+        throw new McpError(ErrorCode.InvalidParams, 'sharePointSiteRole only applies together with sharePointSites.');
+      }
+      if (!SHAREPOINT_SITE_ROLES.includes(options.sharePointSiteRole)) {
+        throw new McpError(
+          ErrorCode.InvalidParams,
+          `sharePointSiteRole must be one of ${SHAREPOINT_SITE_ROLES.join(', ')}.`
+        );
+      }
+    }
+
+    const hasPassword = nonEmpty(rest.password);
+    if (!hasPassword) delete rest.password;
+
+    const scheduled = options.scheduledTime !== undefined ? parseFutureTime(options.scheduledTime) : undefined;
+    if (scheduled !== undefined && hasPassword) {
+      throw new McpError(
+        ErrorCode.InvalidParams,
+        'Do not send a password with scheduledTime: CIPP stores it readable in the scheduled task until the task runs. ' +
+          'Omit it, then use cipp_reset_password once the account exists.'
+      );
+    }
+
+    const body: Record<string, unknown> = { tenantFilter, username, Domain: domain, ...rest };
+
+    if (options.mustChangePassword !== undefined) {
+      body.MustChangePass = options.mustChangePassword === true;
+    } else if (!hasPassword) {
+      body.MustChangePass = true;
+    }
+    if (nonEmpty(options.usageLocation)) body.usageLocation = options.usageLocation.trim();
+    if (nonEmpty(options.mobilePhone)) body.mobilePhone = options.mobilePhone.trim();
+    if (licenses.length > 0) body.licenses = { value: licenses };
+    if (groupIds.length > 0) body.AddToGroups = groupIds.map((value) => ({ value }));
+    // Split on whitespace upstream.
+    if (aliases.length > 0) body.AddedAliases = aliases.join(' ');
+    if (sharedMailboxes.length > 0) body.sharedMailboxes = sharedMailboxes.map((value) => ({ value }));
+    if (sharedCalendars.length > 0) body.sharedCalendars = sharedCalendars.map((value) => ({ value }));
+    if (scheduled !== undefined) {
+      body.Scheduled = { Enabled: true, date: scheduled };
+      // Invoke-AddUser names the task from PrimDomain, not Domain.
+      body.PrimDomain = { value: domain };
+    }
+
+    if (nonEmpty(options.managerId)) {
+      const manager = await this.resolveUserIdentity(
+        tenantFilter,
+        options.managerId.trim(),
+        'Nothing was created: the manager could not be found.'
+      );
+      body.setManager = { value: manager.id };
+    }
+    if (nonEmpty(options.copyGroupsFrom)) {
+      const source = await this.resolveUserIdentity(
+        tenantFilter,
+        options.copyGroupsFrom.trim(),
+        'Nothing was created: CIPP copies no groups, and reports no error, when the user to copy from does not exist.'
+      );
+      body.copyFrom = { value: source.id };
+    }
+    if (sharePointSites.length > 0) {
+      body.sharePointSites = await this.resolveSharePointSites(tenantFilter, sharePointSites);
+      if (options.sharePointSiteRole !== undefined) {
+        body.sharePointSiteRole = { value: options.sharePointSiteRole };
+      }
+    }
+
+    return {
+      userPrincipalName,
+      ...(scheduled !== undefined ? { scheduledFor: new Date(scheduled * 1000).toISOString() } : {}),
+      body,
+    };
+  }
+
+  /**
+   * Look up SharePoint sites by URL and return them in the shape
+   * `New-CIPPUserTask` reads. It needs the site's template to choose between
+   * the Microsoft 365 group behind the site and the site's own role groups.
+   *
+   * `ownerPrincipalName` carries the group. ListSites' `groupId` is preferred
+   * because its `ownerPrincipalName` comes from Graph's usage report, which is
+   * a hash when the tenant conceals names in reports.
+   */
+  private async resolveSharePointSites(
+    tenantFilter: string,
+    urls: string[]
+  ): Promise<Array<{ value: string; addedFields: Record<string, unknown> }>> {
+    const normalise = (url: string) => url.trim().replace(/\/+$/, '').toLowerCase();
+    const rows = objectRows(
+      await this.request<unknown>('GET', 'ListSites', { TenantFilter: tenantFilter, Type: 'SharePointSiteUsage' })
+    );
+    return urls.map((url) => {
+      const site = rows.find((r) => typeof r.webUrl === 'string' && normalise(r.webUrl) === normalise(url));
+      if (!site) {
+        throw new McpError(
+          ErrorCode.InvalidParams,
+          `SharePoint site "${url}" was not found in ${tenantFilter}. Nothing was created. Pass the site's full URL.`
+        );
+      }
+      const groupId =
+        typeof site.groupId === 'string' && GUID_RE.test(site.groupId) && !/^[0-]+$/.test(site.groupId)
+          ? site.groupId
+          : undefined;
+      return {
+        value: site.webUrl as string,
+        addedFields: {
+          rootWebTemplate: site.rootWebTemplate ?? (groupId ? 'Group' : undefined),
+          ownerPrincipalName: groupId ?? site.ownerPrincipalName,
+        },
+      };
     });
   }
 
