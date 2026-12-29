@@ -130,6 +130,12 @@ export class CippToolHandler {
           break;
         }
 
+        case 'cipp_list_user_templates': {
+          const { tenantFilter } = args as { tenantFilter: string };
+          result = await this.cippService.listUserTemplates(tenantFilter);
+          break;
+        }
+
         case 'cipp_edit_user': {
           const {
             tenantFilter,

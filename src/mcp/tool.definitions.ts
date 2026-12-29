@@ -255,6 +255,26 @@ export const TOOL_DEFINITIONS: McpToolDefinition[] = [
     },
   },
   {
+    name: 'cipp_list_user_templates',
+    description:
+      'List the new-user templates saved in CIPP for a tenant, including those saved for all tenants. ' +
+      'Use one to fill in cipp_create_user. CIPP saves form choices as { label, value }: pass the value. Read-only.',
+    annotations: {
+      title: 'List new-user templates',
+      readOnlyHint: true,
+      destructiveHint: false,
+      idempotentHint: true,
+      openWorldHint: true,
+    },
+    inputSchema: {
+      type: 'object',
+      properties: {
+        tenantFilter: TENANT_FILTER_PROP,
+      },
+      required: ['tenantFilter'],
+    },
+  },
+  {
     name: 'cipp_edit_user',
     description:
       "⚠ HIGH-IMPACT. Edits an existing user's properties, which can include " +
@@ -1597,6 +1617,7 @@ export const TOOL_CATEGORIES: Record<string, string[]> = {
   users: [
     'cipp_list_users',
     'cipp_create_user',
+    'cipp_list_user_templates',
     'cipp_edit_user',
     'cipp_disable_user',
     'cipp_reset_password',

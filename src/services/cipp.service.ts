@@ -2012,6 +2012,19 @@ export class CippService {
     return { ...response, status, userPrincipalName, failures, skipped, message };
   }
 
+  /**
+   * List the new-user templates saved in CIPP that apply to a tenant: its own,
+   * plus those saved for all tenants. Calls the `ListNewUserDefaults` Azure
+   * Function.
+   *
+   * @param tenantFilter - Tenant domain or identifier.
+   */
+  async listUserTemplates(tenantFilter: string): Promise<unknown[]> {
+    return objectRows(
+      await this.request<unknown>('GET', 'ListNewUserDefaults', { TenantFilter: tenantFilter })
+    );
+  }
+
   /** Validate a create request and resolve everything it refers to. Changes nothing. */
   private async prepareCreateUser(
     tenantFilter: string,
@@ -2082,7 +2095,7 @@ export class CippService {
     if (scheduled !== undefined && hasPassword) {
       throw new McpError(
         ErrorCode.InvalidParams,
-        'Do not send a password with scheduledTime: CIPP stores it readable in the scheduled task until the task runs. ' +
+        'Do not send a password with scheduledTime: CIPP keeps it readable in the scheduled task. ' +
           'Omit it, then use cipp_reset_password once the account exists.'
       );
     }
