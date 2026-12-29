@@ -171,6 +171,11 @@ export function parseFutureTime(value: string): number {
         `"2026-06-01T09:00:00-05:00") or Unix epoch seconds; got "${value}".`
     );
   }
+  const [, year, month, day] = /^(\d{4})-(\d{2})-(\d{2})T/.exec(trimmed) ?? [];
+  // Date.parse rolls 31 February over into March instead of refusing it.
+  if (day !== undefined && Number(day) > new Date(Date.UTC(Number(year), Number(month), 0)).getUTCDate()) {
+    throw new McpError(ErrorCode.InvalidParams, `scheduledTime "${value}" is a date that does not exist.`);
+  }
   const epoch = toUnixSeconds(trimmed, 'scheduledTime');
   if (epoch > MAX_SCHEDULE_EPOCH) {
     throw new McpError(
@@ -314,7 +319,8 @@ const ONBOARDING_REFUSED_RE = /^skipped (mailbox|calendar) access/i;
  * copied into `failures`.
  */
 function onboardingFailures(raw: unknown, skipped: string[]): string[] {
-  const entries = Array.isArray(raw) ? raw : raw === undefined || raw === null ? [] : [raw];
+  // PowerShell output nests when an upstream helper emits more than one value.
+  const entries: unknown[] = [raw].flat(Infinity);
   const failures: string[] = [];
   for (const entry of entries) {
     let text: string;
@@ -1443,28 +1449,31 @@ function isUserNotFoundYet(err: unknown): err is CippHttpError {
   return err.status >= 500 && err.status <= 599 && bodyIndicatesGraphNotFound(err.responseBody);
 }
 
-// ---------------------------------------------------------------------------
-// Group membership
-// ---------------------------------------------------------------------------
-
-/** GUID shape `Resolve-CIPPDirectoryId` and Graph treat as an object id. */
 /**
  * `New-CIPPUserTask` copies groups and sets the manager outside any try/catch,
- * after the account exists, so an `AddUser` 5xx or a dropped connection does
- * not mean nothing was created. Only its "Failed to create user" does.
+ * after the account exists, so an `AddUser` 5xx, a dropped connection or
+ * an unreadable response does not mean nothing was created. Only its "Failed to
+ * create user" does.
  */
 function withAccountMayExistWarning(err: unknown, userPrincipalName: string): unknown {
   if (!(err instanceof McpError)) return err;
   const crashed =
     err instanceof CippHttpError && err.status >= 500 && !/failed to create user/i.test(err.responseBody);
-  const dropped = !(err instanceof CippHttpError) && err.message.includes('Network error communicating with CIPP API');
-  if (!crashed && !dropped) return err;
+  const outcomeLost =
+    !(err instanceof CippHttpError) &&
+    /Network error communicating with CIPP API|Failed to parse CIPP API response/.test(err.message);
+  if (!crashed && !outcomeLost) return err;
   return new McpError(
     ErrorCode.InternalError,
     `${err.message} The account ${userPrincipalName} may already exist: look it up before trying again.`
   );
 }
 
+// ---------------------------------------------------------------------------
+// Group membership
+// ---------------------------------------------------------------------------
+
+/** GUID shape `Resolve-CIPPDirectoryId` and Graph treat as an object id. */
 const GUID_RE = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 
 /** The four group kinds CIPP's `Get-CIPPGroupType` distinguishes. */
@@ -1801,7 +1810,9 @@ export class CippService {
       const message = err instanceof Error ? err.message : String(err);
       throw new McpError(
         ErrorCode.InternalError,
-        isMessageTrace
+        // The parser quotes the text around the error, and an AddUser response
+        // carries the new password.
+        isMessageTrace || path === 'AddUser'
           ? `Failed to parse CIPP API response as JSON (${method} ${path}).`
           : `Failed to parse CIPP API response as JSON (${method} ${url.toString()}): ${message}`
       );
@@ -1989,8 +2000,10 @@ export class CippService {
       status = 'scheduled_unconfirmed';
       message =
         `CIPP was asked to create ${userPrincipalName} at ${scheduledFor}. It reports success even when its ` +
-        `scheduler rejected the task (for example, as a duplicate), so confirm that "New user creation: ` +
-        `${userPrincipalName}" is in cipp_list_scheduled_items before reporting it as scheduled. CIPP hides the ` +
+        `scheduler rejected the task, so check cipp_list_scheduled_items before reporting it as scheduled: find ` +
+        `"New user creation: ${userPrincipalName}" and confirm its ScheduledTime and Parameters.UserObj match this ` +
+        `request. If they differ, an older task with the same name is still in place and this request was discarded; ` +
+        `remove the older task in CIPP, then try again. CIPP hides the ` +
         `generated password in the saved task result; after the account is created, use cipp_reset_password to get one.`;
     } else if (failures.length > 0 && confirmed) {
       status = 'partial';
@@ -2102,8 +2115,13 @@ export class CippService {
 
     const body: Record<string, unknown> = { tenantFilter, username, Domain: domain, ...rest };
 
-    if (options.mustChangePassword !== undefined) {
-      body.MustChangePass = options.mustChangePassword === true;
+    // `??` treats an explicit null as not given.
+    const mustChange: unknown = options.mustChangePassword ?? undefined;
+    if (mustChange !== undefined) {
+      if (typeof mustChange !== 'boolean') {
+        throw new McpError(ErrorCode.InvalidParams, 'mustChangePassword must be true or false.');
+      }
+      body.MustChangePass = mustChange;
     } else if (!hasPassword) {
       body.MustChangePass = true;
     }
@@ -2158,7 +2176,8 @@ export class CippService {
    *
    * `ownerPrincipalName` carries the group. ListSites' `groupId` is preferred
    * because its `ownerPrincipalName` comes from Graph's usage report, which is
-   * a hash when the tenant conceals names in reports.
+   * a hash when the tenant conceals names in reports. A hash is left out, so
+   * that CIPP looks the group up from the site URL instead.
    */
   private async resolveSharePointSites(
     tenantFilter: string,
@@ -2180,11 +2199,15 @@ export class CippService {
         typeof site.groupId === 'string' && GUID_RE.test(site.groupId) && !/^[0-]+$/.test(site.groupId)
           ? site.groupId
           : undefined;
+      const owner =
+        typeof site.ownerPrincipalName === 'string' && site.ownerPrincipalName.includes('@')
+          ? site.ownerPrincipalName
+          : undefined;
       return {
         value: site.webUrl as string,
         addedFields: {
           rootWebTemplate: site.rootWebTemplate ?? (groupId ? 'Group' : undefined),
-          ownerPrincipalName: groupId ?? site.ownerPrincipalName,
+          ownerPrincipalName: groupId ?? owner,
         },
       };
     });

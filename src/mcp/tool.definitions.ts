@@ -142,7 +142,7 @@ export const TOOL_DEFINITIONS: McpToolDefinition[] = [
       'aliases and shared access, now or at scheduledTime. ' +
       'The response can contain the new password (or a PWPush link): treat it as a secret. ' +
       'status "partial" means the account EXISTS but the steps in failures did not happen; fix those, ' +
-      'never create the user again. "scheduled_unconfirmed" must be verified with cipp_list_scheduled_items.',
+      'never create the user again. "scheduled_unconfirmed" must be verified as its message describes.',
     annotations: {
       title: 'Create user (high-impact)',
       readOnlyHint: false,

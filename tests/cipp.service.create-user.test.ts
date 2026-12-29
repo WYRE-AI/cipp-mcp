@@ -142,7 +142,10 @@ describe('CippService createUser onboarding options', () => {
     jest.restoreAllMocks();
   });
 
-  function mockCipp(addUser: () => Response | Promise<Response> = () => jsonResponse({ Results: CREATED })) {
+  function mockCipp(
+    addUser: () => Response | Promise<Response> = () => jsonResponse({ Results: CREATED }),
+    extraSites: unknown[] = []
+  ) {
     const users = [
       { id: MANAGER_ID, userPrincipalName: 'boss@contoso.com' },
       { id: TEMPLATE_ID, userPrincipalName: 'peer@contoso.com' },
@@ -165,6 +168,7 @@ describe('CippService createUser onboarding options', () => {
             rootWebTemplate: 'Communication Site',
             ownerPrincipalName: 'admin@contoso.com',
           },
+          ...extraSites,
         ]);
       }
       if (url.includes('/api/AddUser')) return addUser();
@@ -226,6 +230,25 @@ describe('CippService createUser onboarding options', () => {
     expect(queryOf(fetchMock, '/api/ListSites').get('Type')).toBe('SharePointSiteUsage');
   });
 
+  it('treats a null mustChangePassword as not given', async () => {
+    const fetchMock = mockCipp();
+    await svc.createUser(TENANT, BASE, { mustChangePassword: null as unknown as undefined });
+    expect(bodyOf(fetchMock, '/api/AddUser').MustChangePass).toBe(true);
+  });
+
+  // ListSites' ownerPrincipalName is a hash when the tenant conceals names in
+  // reports, and sending one stops CIPP looking the group up from the URL.
+  it('leaves out a site owner that is not an address', async () => {
+    const site = 'https://contoso.sharepoint.com/sites/Hidden';
+    const fetchMock = mockCipp(undefined, [
+      { webUrl: site, rootWebTemplate: 'Group', ownerPrincipalName: '0A1B2C3D4E5F60718293A4B5C6D7E8F9' },
+    ]);
+    await svc.createUser(TENANT, BASE, { sharePointSites: [site] });
+    expect(bodyOf(fetchMock, '/api/AddUser').sharePointSites).toEqual([
+      { value: site, addedFields: { rootWebTemplate: 'Group' } },
+    ]);
+  });
+
   it('omits password and forces a change when none is supplied', async () => {
     const fetchMock = mockCipp();
     await svc.createUser(TENANT, BASE);
@@ -256,6 +279,8 @@ describe('CippService createUser onboarding options', () => {
     ['a past scheduledTime', TENANT, {}, { scheduledTime: '2020-01-01T00:00:00Z' }, /past/],
     ['a scheduledTime without a timezone', TENANT, {}, { scheduledTime: '2099-01-01T09:00:00' }, /timezone/],
     ['a scheduledTime in milliseconds', TENANT, {}, { scheduledTime: '4070941200000' }, /seconds/],
+    ['a date that does not exist', TENANT, {}, { scheduledTime: '2099-02-31T09:00:00Z' }, /does not exist/],
+    ['a non-boolean mustChangePassword', TENANT, {}, { mustChangePassword: 'true' }, /mustChangePassword/],
     ['a password on a scheduled create', TENANT, { password: PASSWORD }, { scheduledTime: '2099-01-01T09:00:00Z' }, /password/],
   ])('refuses %s before creating anything', async (_name, tenant, userData, options, message) => {
     const fetchMock = mockCipp();
@@ -299,6 +324,7 @@ describe('CippService createUser onboarding options', () => {
           { resultText: 'Username: terror@contoso.com', copyField: 'terror@contoso.com', state: 'success' },
           { resultText: 'Password: fail-Error1', copyField: 'fail-Error1', state: 'success' },
           'Added user to group: Error Reports',
+          ['', '', 'Added Aliases: terror@contoso.com'],
         ],
       })
     );
@@ -324,6 +350,11 @@ describe('CippService createUser onboarding options', () => {
     expect(result.status).toBe('scheduled_unconfirmed');
     expect(result.message).toContain('cipp_list_scheduled_items');
     expect(result.message).toContain('cipp_reset_password');
+    // A rejected duplicate leaves the older task, with the same name, in the
+    // list. Only the time and options tell the two apart.
+    expect(result.message).toContain('2099-01-01T09:00:00.000Z');
+    expect(result.message).toMatch(/ScheduledTime/);
+    expect(result.message).toMatch(/older task/);
   });
 
   it('does not claim success for a 200 that never says the user was created', async () => {
@@ -341,6 +372,13 @@ describe('CippService createUser onboarding options', () => {
   it('warns that the account may exist when the connection drops', async () => {
     mockCipp(() => Promise.reject(new Error('socket hang up')));
     await expect(svc.createUser(TENANT, BASE)).rejects.toThrow(/may already exist/);
+  });
+
+  it('warns, without quoting the body, when the response cannot be parsed', async () => {
+    mockCipp(() => ({ ok: true, status: 200, text: async () => `{"Password": ${PASSWORD}}` }) as unknown as Response);
+    const call = svc.createUser(TENANT, BASE);
+    await expect(call).rejects.toThrow(/may already exist/);
+    await expect(call).rejects.not.toThrow('Sup3r');
   });
 
   it('gives no such warning when CIPP says creation itself failed', async () => {

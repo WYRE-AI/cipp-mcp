@@ -170,8 +170,9 @@ Add to your `claude_desktop_config.json`:
 `create_user` can set up the whole account in one call: licenses, manager,
 groups (listed, or copied from another user), aliases, shared mailboxes and
 calendars, SharePoint sites, and a start time. `list_user_templates` returns the
-new-user templates saved in CIPP. Everything the request refers to is checked
-first, so an unknown manager or site is refused before an account exists.
+new-user templates saved in CIPP. The manager, the user to copy groups from and
+the SharePoint sites are looked up first, so an unknown one is refused before an
+account exists. A wrong license, group or shared mailbox is only found afterwards.
 
 - **Read `status`, not the HTTP code.** `partial` means the account exists and
   the steps in `failures` did not happen: fix those, do not create the user
@@ -184,10 +185,12 @@ first, so an unknown manager or site is refused before an account exists.
   link instead. Without a `password`, CIPP generates one and the user must
   change it at first sign-in.
 - **A scheduled create is `scheduled_unconfirmed`.** CIPP reports success even
-  when its scheduler rejected the task, so check `list_scheduled_items`. It hides
-  the generated password in the saved result; use `reset_password` once the
-  account exists. A `password` with `scheduledTime` is refused, because CIPP
-  would keep it readable in the task.
+  when its scheduler rejected the task, which it does when an unfinished task for
+  the same user exists. Check that the task in `list_scheduled_items` has this
+  request's time and options, not an older one's. CIPP hides the generated
+  password in the saved result; use `reset_password` once the account exists. A
+  `password` with `scheduledTime` is refused, because CIPP would keep it readable
+  in the task.
 - `create_user` needs the `Identity.User.ReadWrite` role on the CIPP API client,
   and `sharePointSites` also needs `Sharepoint.Site.Read`.
 
