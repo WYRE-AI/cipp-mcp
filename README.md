@@ -172,8 +172,17 @@ groups (listed, or copied from another user), aliases, shared mailboxes and
 calendars, SharePoint sites, and a start time. `list_user_templates` returns the
 new-user templates saved in CIPP. The manager, the user to copy groups from and
 the SharePoint sites are looked up first, so an unknown one is refused before an
-account exists. A wrong license, group or shared mailbox is only found afterwards.
+account exists. A wrong license or shared mailbox can still fail after creation.
 
+- **Group checks require `CIPP.Core.Read` on the CIPP API client.** Before creating
+  or scheduling a user, `cipp_create_user` checks every group in `groupIds` and
+  every direct group membership of `copyGroupsFrom` through `ListGraphRequest`.
+  A role-assignable group can grant Entra admin roles. If any group is
+  role-assignable or cannot be verified, the whole call fails and lists the
+  affected groups or copy source. Only set `allowRoleAssignableGroups: true`
+  when that access is intended. It bypasses both checks. CIPP reads copied
+  memberships again at execution time, so later membership changes are outside
+  this check. Use explicit `groupIds` to keep a scheduled group list fixed.
 - **Read `status`, not the HTTP code.** `partial` means the account exists and
   the steps in `failures` did not happen: fix those, do not create the user
   again. If CIPP crashes or the connection drops partway, the error says the

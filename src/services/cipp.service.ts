@@ -252,6 +252,8 @@ export interface OnboardingOptions {
   copyGroupsFrom?: string;
   /** Group object ids. */
   groupIds?: string[];
+  /** Local opt-in to bypass the role-assignable group check. */
+  allowRoleAssignableGroups?: boolean;
   aliases?: string[];
   sharedMailboxes?: string[];
   sharedCalendars?: string[];
@@ -1957,7 +1959,7 @@ export class CippService {
    * Split the UPN here so callers keep one natural `userPrincipalName`
    * argument.
    *
-   * Every option is a field `Invoke-AddUser`, `New-CIPPUser` or
+   * Except for the local group safety check, options map to fields `Invoke-AddUser`, `New-CIPPUser` or
    * `New-CIPPUserTask` reads. Upstream answers HTTP 200 even when a step after
    * account creation failed, so the outcome is read from `Results`. When a
    * later step crashes instead, it answers 500 with the account already
@@ -2077,6 +2079,10 @@ export class CippService {
     const isAddress = (v: string) => /^[^\s@]+@[^\s@]+$/.test(v);
     const licenses = optionalStringList(options.licenses, 'licenses', isGuid, 'license SKU ids (GUIDs, see cipp_list_licenses)');
     const groupIds = optionalStringList(options.groupIds, 'groupIds', isGuid, 'group object ids (GUIDs, see cipp_list_groups)');
+    const allowRoleGroups = options.allowRoleAssignableGroups ?? false;
+    if (typeof allowRoleGroups !== 'boolean') {
+      throw new McpError(ErrorCode.InvalidParams, 'allowRoleAssignableGroups must be true or false.');
+    }
     const aliases = optionalStringList(options.aliases, 'aliases', isAddress, 'full email addresses');
     const sharedMailboxes = optionalStringList(options.sharedMailboxes, 'sharedMailboxes', isAddress, 'mailbox addresses');
     const sharedCalendars = optionalStringList(options.sharedCalendars, 'sharedCalendars', isAddress, 'mailbox addresses');
@@ -2147,13 +2153,25 @@ export class CippService {
       );
       body.setManager = { value: manager.id };
     }
+    let copySource: { id: string; name: string } | undefined;
     if (nonEmpty(options.copyGroupsFrom)) {
-      const source = await this.resolveUserIdentity(
+      const name = options.copyGroupsFrom.trim();
+      const { id } = await this.resolveUserIdentity(
         tenantFilter,
-        options.copyGroupsFrom.trim(),
+        name,
         'Nothing was created: CIPP copies no groups, and reports no error, when the user to copy from does not exist.'
       );
-      body.copyFrom = { value: source.id };
+      if (!isGuid(id) || (isGuid(name) && name.toLowerCase() !== id.toLowerCase())) {
+        throw new McpError(
+          ErrorCode.InvalidParams,
+          `Could not resolve copyGroupsFrom "${name}". Nothing was created or scheduled.`
+        );
+      }
+      copySource = { id, name };
+      body.copyFrom = { value: id };
+    }
+    if (!allowRoleGroups && (groupIds.length > 0 || copySource)) {
+      await this.checkOnboardingGroups(tenantFilter, groupIds, copySource);
     }
     if (sharePointSites.length > 0) {
       body.sharePointSites = await this.resolveSharePointSites(tenantFilter, sharePointSites);
@@ -2167,6 +2185,76 @@ export class CippService {
       ...(scheduled !== undefined ? { scheduledFor: new Date(scheduled * 1000).toISOString() } : {}),
       body,
     };
+  }
+
+  private async checkOnboardingGroups(
+    tenantFilter: string,
+    groupIds: string[],
+    source?: { id: string; name: string }
+  ): Promise<void> {
+    const blocked = new Set<string>();
+    const unknown = new Set<string>();
+
+    const check = async (endpoint: string, target: string, expectedId?: string) => {
+      let response: { Results?: unknown; Metadata?: Record<string, unknown> } | null;
+      try {
+        response = await this.request<typeof response>('GET', 'ListGraphRequest', {
+          tenantFilter,
+          Endpoint: endpoint,
+          $select: 'id,displayName,isAssignableToRole',
+        });
+      } catch {
+        unknown.add(target);
+        return;
+      }
+      const rows = response?.Results;
+      const metadata = response?.Metadata;
+      if (
+        !Array.isArray(rows) ||
+        !metadata || typeof metadata !== 'object' || Array.isArray(metadata) ||
+        (metadata.Queued !== undefined && metadata.Queued !== false) ||
+        metadata.nextLink != null ||
+        (expectedId && rows.length !== 1)
+      ) {
+        unknown.add(target);
+        return;
+      }
+      // PowerShell can serialize an empty membership collection as [null].
+      if (!expectedId && rows.length === 1 && rows[0] === null) return;
+
+      for (const row of rows) {
+        const { id, displayName, CippStatus, isAssignableToRole } = asRecord(row);
+        if (
+          typeof id !== 'string' || !GUID_RE.test(id) ||
+          (expectedId && id.toLowerCase() !== expectedId.toLowerCase())
+        ) {
+          unknown.add(target);
+          continue;
+        }
+        const label = nonEmpty(displayName) ? `${displayName} (${id})` : id;
+        // Graph's explicit null means the immutable flag was never set. A missing flag is unknown.
+        if (
+          (CippStatus !== undefined && CippStatus !== 'Good') ||
+          (typeof isAssignableToRole !== 'boolean' && isAssignableToRole !== null)
+        ) {
+          unknown.add(expectedId ? label : `${label} from ${target}`);
+        } else if (isAssignableToRole === true) {
+          blocked.add(label);
+        }
+      }
+    };
+
+    for (const id of groupIds) await check(`groups/${id}`, id, id);
+    if (source) {
+      await check(`users/${source.id}/memberOf/microsoft.graph.group`, `copyGroupsFrom "${source.name}" (${source.id})`);
+    }
+    if (blocked.size || unknown.size) {
+      const reasons = [];
+      if (blocked.size) reasons.push(`Role-assignable groups can grant admin roles: ${[...blocked].join(', ')}.`);
+      if (unknown.size) reasons.push(`Could not verify role-assignability for ${[...unknown].join(', ')}. Check CIPP.Core.Read.`);
+      throw new McpError(ErrorCode.InvalidParams,
+        `Nothing was created or scheduled. ${reasons.join(' ')} Set allowRoleAssignableGroups to true only if this access is intended.`);
+    }
   }
 
   /**

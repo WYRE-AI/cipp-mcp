@@ -144,13 +144,18 @@ describe('CippService createUser onboarding options', () => {
 
   function mockCipp(
     addUser: () => Response | Promise<Response> = () => jsonResponse({ Results: CREATED }),
-    extraSites: unknown[] = []
+    extraSites: unknown[] = [],
+    graph: (endpoint: string) => Response = (endpoint) => jsonResponse({
+      Results: endpoint.startsWith('groups/') ? [{ id: GROUP_ID, isAssignableToRole: false }] : [],
+      Metadata: {},
+    })
   ) {
     const users = [
       { id: MANAGER_ID, userPrincipalName: 'boss@contoso.com' },
       { id: TEMPLATE_ID, userPrincipalName: 'peer@contoso.com' },
     ];
     const fetchMock = jest.fn<Promise<Response>, [string, RequestInit]>(async (url) => {
+      if (url.includes('/api/ListGraphRequest')) return graph(new URL(url).searchParams.get('Endpoint')!);
       if (url.includes('/api/ListUsers')) {
         const filter = new URL(url).searchParams.get('graphFilter') ?? '';
         return jsonResponse(users.filter((u) => filter.includes(u.userPrincipalName)));
@@ -181,6 +186,7 @@ describe('CippService createUser onboarding options', () => {
   it('sends the original body when no options are given', async () => {
     const fetchMock = mockCipp();
     await svc.createUser(TENANT, { ...BASE, password: PASSWORD });
+    expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(bodyOf(fetchMock, '/api/AddUser')).toEqual({
       tenantFilter: TENANT,
       username: 'alice',
@@ -188,6 +194,99 @@ describe('CippService createUser onboarding options', () => {
       displayName: 'Alice Smith',
       password: PASSWORD,
     });
+  });
+
+  const peer = 'peer@contoso.com';
+  const copiedId = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
+  const safe = { id: GROUP_ID, isAssignableToRole: false, CippStatus: 'Good' };
+  const privileged = { id: GROUP_ID, displayName: 'Admins', isAssignableToRole: true };
+
+  it.each([undefined, '2099-01-01T09:00:00Z'])('reports all privileged groups before AddUser (scheduledTime %s)', async (scheduledTime) => {
+    const fetchMock = mockCipp(undefined, [], (endpoint) => jsonResponse({
+      Results: endpoint.startsWith('groups/') ? [privileged] : [
+        safe, { ...privileged, id: copiedId, displayName: 'Operators' },
+      ],
+      Metadata: {},
+    }));
+    const call = svc.createUser(TENANT, BASE, { groupIds: [GROUP_ID], copyGroupsFrom: peer, scheduledTime });
+    await expect(call).rejects.toThrow(new RegExp(`Role-assignable.*Admins.*${GROUP_ID}.*Operators.*${copiedId}.*allowRoleAssignableGroups`));
+    expect(calledEndpoint(fetchMock, '/api/AddUser')).toBe(false);
+    const queries = fetchMock.mock.calls.filter(([url]) => url.includes('/api/ListGraphRequest'))
+      .map(([url]) => Object.fromEntries(new URL(url).searchParams));
+    const params = { tenantFilter: TENANT, $select: 'id,displayName,isAssignableToRole' };
+    expect(queries).toEqual([
+      { ...params, Endpoint: `groups/${GROUP_ID}` },
+      { ...params, Endpoint: `users/${TEMPLATE_ID}/memberOf/microsoft.graph.group` },
+    ]);
+  });
+
+  it('refuses direct role-assignable groups without a copy source', async () => {
+    const fetchMock = mockCipp(undefined, [], () => jsonResponse({ Results: [privileged], Metadata: {} }));
+    await expect(svc.createUser(TENANT, BASE, { groupIds: [GROUP_ID] })).rejects.toThrow(/Admins/);
+    expect(calledEndpoint(fetchMock, '/api/AddUser')).toBe(false);
+  });
+
+  it('refuses a different user returned for the requested copy source id', async () => {
+    const fetchMock = mockCipp();
+    fetchMock.mockResolvedValueOnce(jsonResponse([{ id: MANAGER_ID, userPrincipalName: peer }]));
+    await expect(svc.createUser(TENANT, BASE, { copyGroupsFrom: TEMPLATE_ID })).rejects.toThrow(TEMPLATE_ID);
+    expect(calledEndpoint(fetchMock, '/api/ListGraphRequest')).toBe(false);
+    expect(calledEndpoint(fetchMock, '/api/AddUser')).toBe(false);
+  });
+
+  it.each([false, null])('checks a copied group even with allowRoleAssignableGroups=%s', async (value) => {
+    const fetchMock = mockCipp(undefined, [], () => jsonResponse({ Results: [privileged], Metadata: {} }));
+    await expect(svc.createUser(TENANT, BASE, {
+      copyGroupsFrom: peer, allowRoleAssignableGroups: value as boolean,
+    })).rejects.toThrow(/Admins/);
+    expect(calledEndpoint(fetchMock, '/api/AddUser')).toBe(false);
+  });
+
+  it('accepts explicit null on a matching group and an empty PowerShell membership collection', async () => {
+    const fetchMock = mockCipp(undefined, [], (endpoint) => jsonResponse({
+      Results: endpoint.startsWith('groups/') ? [{ id: copiedId.toUpperCase(), isAssignableToRole: null }] : [null],
+      Metadata: {},
+    }));
+    await svc.createUser(TENANT, BASE, { groupIds: [copiedId], copyGroupsFrom: peer });
+    expect(bodyOf(fetchMock, '/api/AddUser')).toMatchObject({
+      AddToGroups: [{ value: copiedId }], copyFrom: { value: TEMPLATE_ID },
+    });
+  });
+
+  it.each([
+    { Results: [] }, { Results: [null] }, { Results: [safe, safe] },
+    { Results: [{ id: GROUP_ID }] }, { Results: [{ ...safe, isAssignableToRole: 'false' }] },
+    { Results: [{ ...safe, id: copiedId }] }, { Results: [{ ...safe, CippStatus: 'Error', isAssignableToRole: null }] },
+    { Results: [safe], Metadata: null },
+  ])('fails closed for an unverifiable direct group %j', async (response) => {
+    const fetchMock = mockCipp(undefined, [], () => jsonResponse({ Metadata: {}, ...response }));
+    await expect(svc.createUser(TENANT, BASE, { groupIds: [GROUP_ID] })).rejects.toThrow(GROUP_ID);
+    expect(calledEndpoint(fetchMock, '/api/AddUser')).toBe(false);
+  });
+
+  it.each([
+    errorResponse(403, 'Forbidden'), jsonResponse({}), jsonResponse({ Results: null, Metadata: {} }),
+    jsonResponse({ Results: [], Metadata: { Queued: true } }),
+    jsonResponse({ Results: [safe], Metadata: { nextLink: 'more' } }),
+    jsonResponse({ Results: [safe, null], Metadata: {} }),
+    jsonResponse({ Results: [{ isAssignableToRole: null }], Metadata: {} }),
+    jsonResponse({ Results: [{ id: GROUP_ID }], Metadata: {} }),
+  ])('names the source when memberships cannot be verified (case %#)', async (response) => {
+    const fetchMock = mockCipp(undefined, [], () => response);
+    await expect(svc.createUser(TENANT, BASE, { copyGroupsFrom: peer })).rejects.toThrow(peer);
+    expect(calledEndpoint(fetchMock, '/api/AddUser')).toBe(false);
+  });
+
+  it('passes explicit opt-in through the tool and keeps it local', async () => {
+    const fetchMock = mockCipp();
+    const result = await new CippToolHandler(svc, logger).handleToolCall('cipp_create_user', {
+      tenantFilter: TENANT, ...BASE, groupIds: [GROUP_ID], copyGroupsFrom: peer, allowRoleAssignableGroups: true,
+    });
+    expect(result.isError).toBeFalsy();
+    expect(calledEndpoint(fetchMock, '/api/ListGraphRequest')).toBe(false);
+    const body = bodyOf(fetchMock, '/api/AddUser');
+    expect(body).toMatchObject({ AddToGroups: [{ value: GROUP_ID }], copyFrom: { value: TEMPLATE_ID } });
+    expect(body).not.toHaveProperty('allowRoleAssignableGroups');
   });
 
   it('maps every onboarding option to the field CIPP reads', async () => {
@@ -280,6 +379,8 @@ describe('CippService createUser onboarding options', () => {
     ['a scheduledTime without a timezone', TENANT, {}, { scheduledTime: '2099-01-01T09:00:00' }, /timezone/],
     ['a scheduledTime in milliseconds', TENANT, {}, { scheduledTime: '4070941200000' }, /seconds/],
     ['a date that does not exist', TENANT, {}, { scheduledTime: '2099-02-31T09:00:00Z' }, /does not exist/],
+    ['a string opt-in', TENANT, {}, { allowRoleAssignableGroups: 'true' }, /allowRoleAssignableGroups/],
+    ['a numeric opt-in', TENANT, {}, { allowRoleAssignableGroups: 1 }, /allowRoleAssignableGroups/],
     ['a non-boolean mustChangePassword', TENANT, {}, { mustChangePassword: 'true' }, /mustChangePassword/],
     ['a password on a scheduled create', TENANT, { password: PASSWORD }, { scheduledTime: '2099-01-01T09:00:00Z' }, /password/],
   ])('refuses %s before creating anything', async (_name, tenant, userData, options, message) => {
