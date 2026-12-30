@@ -175,12 +175,17 @@ the SharePoint sites are looked up first, so an unknown one is refused before an
 account exists. A wrong license or shared mailbox can still fail after creation.
 
 - **Group checks require `CIPP.Core.Read` on the CIPP API client.** Before creating
-  or scheduling a user, `cipp_create_user` checks every group in `groupIds` and
-  every direct group membership of `copyGroupsFrom` through `ListGraphRequest`.
-  A role-assignable group can grant Entra admin roles. If any group is
-  role-assignable or cannot be verified, the whole call fails and lists the
-  affected groups or copy source. Only set `allowRoleAssignableGroups: true`
-  when that access is intended. It bypasses both checks. CIPP reads copied
+  or scheduling a user, `cipp_create_user` checks `groupIds`, direct memberships
+  of `copyGroupsFrom` and the Entra groups behind SharePoint Owners and Members
+  grants through `ListGraphRequest`. Members is the default. Visitors and
+  communication site grants use SharePoint's own role groups and skip this check.
+  For other or unknown site templates, CIPP must report a nonzero group GUID.
+  An owner email or a later lookup by site URL cannot verify the group in advance.
+  The whole call fails if any group is role-assignable or cannot be verified.
+  Verification errors retain available HTTP status codes and omit copy source
+  identifiers. Only set `allowRoleAssignableGroups: true` when the access is
+  intended. It bypasses all group checks and logs known group IDs at info level.
+  Role-assignable groups can grant Entra admin roles. CIPP reads copied
   memberships again at execution time, so later membership changes are outside
   this check. Use explicit `groupIds` to keep a scheduled group list fixed.
 - **Read `status`, not the HTTP code.** `partial` means the account exists and

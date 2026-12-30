@@ -140,7 +140,7 @@ export const TOOL_DEFINITIONS: McpToolDefinition[] = [
       'eligibility. Reversible by deleting or disabling the user. ' +
       'Confirm with the user before invoking. Can also assign licenses, groups, a manager, ' +
       'aliases and shared access, now or at scheduledTime. ' +
-      'Before creation or scheduling, groupIds and copyGroupsFrom require CIPP.Core.Read and ' +
+      'Before creation or scheduling, groupIds, copyGroupsFrom and SharePoint group assignments require CIPP.Core.Read and ' +
       'refuse the whole call for role-assignable or unverifiable groups by default. ' +
       'The response can contain the new password (or a PWPush link): treat it as a secret. ' +
       'status "partial" means the account EXISTS but the steps in failures did not happen; fix those, ' +
@@ -221,7 +221,7 @@ export const TOOL_DEFINITIONS: McpToolDefinition[] = [
         },
         allowRoleAssignableGroups: {
           type: 'boolean',
-          description: 'Set true only with explicit approval to bypass group checks for both groupIds and copyGroupsFrom. Membership can grant Entra admin roles. Defaults to false.',
+          description: 'Set true only with explicit approval to bypass group checks for groupIds, copyGroupsFrom and sharePointSites. Membership can grant Entra admin roles. Defaults to false.',
         },
         aliases: {
           type: 'array',
@@ -241,7 +241,7 @@ export const TOOL_DEFINITIONS: McpToolDefinition[] = [
         sharePointSites: {
           type: 'array',
           items: { type: 'string' },
-          description: 'Full URLs of SharePoint sites to add the user to. CIPP grants this about 15 minutes after creation.',
+          description: 'Full URLs of SharePoint sites. Owners and Members require a verifiable Entra group GUID by default, including for unknown templates. Communication sites and Visitors use SharePoint-only permissions. CIPP grants access about 15 minutes after creation.',
         },
         sharePointSiteRole: {
           type: 'string',

@@ -146,7 +146,7 @@ describe('CippService createUser onboarding options', () => {
     addUser: () => Response | Promise<Response> = () => jsonResponse({ Results: CREATED }),
     extraSites: unknown[] = [],
     graph: (endpoint: string) => Response = (endpoint) => jsonResponse({
-      Results: endpoint.startsWith('groups/') ? [{ id: GROUP_ID, isAssignableToRole: false }] : [],
+      Results: endpoint.startsWith('groups/') ? [{ id: endpoint.slice('groups/'.length), isAssignableToRole: false }] : [],
       Metadata: {},
     })
   ) {
@@ -229,7 +229,9 @@ describe('CippService createUser onboarding options', () => {
   it('refuses a different user returned for the requested copy source id', async () => {
     const fetchMock = mockCipp();
     fetchMock.mockResolvedValueOnce(jsonResponse([{ id: MANAGER_ID, userPrincipalName: peer }]));
-    await expect(svc.createUser(TENANT, BASE, { copyGroupsFrom: TEMPLATE_ID })).rejects.toThrow(TEMPLATE_ID);
+    const call = svc.createUser(TENANT, BASE, { copyGroupsFrom: TEMPLATE_ID });
+    await expect(call).rejects.toThrow(/Nothing was created or scheduled.*copyGroupsFrom/);
+    await expect(call).rejects.not.toThrow(new RegExp(`${TEMPLATE_ID}|${MANAGER_ID}`));
     expect(calledEndpoint(fetchMock, '/api/ListGraphRequest')).toBe(false);
     expect(calledEndpoint(fetchMock, '/api/AddUser')).toBe(false);
   });
@@ -271,9 +273,11 @@ describe('CippService createUser onboarding options', () => {
     jsonResponse({ Results: [safe, null], Metadata: {} }),
     jsonResponse({ Results: [{ isAssignableToRole: null }], Metadata: {} }),
     jsonResponse({ Results: [{ id: GROUP_ID }], Metadata: {} }),
-  ])('names the source when memberships cannot be verified (case %#)', async (response) => {
+  ])('redacts the source when memberships cannot be verified (case %#)', async (response) => {
     const fetchMock = mockCipp(undefined, [], () => response);
-    await expect(svc.createUser(TENANT, BASE, { copyGroupsFrom: peer })).rejects.toThrow(peer);
+    const call = svc.createUser(TENANT, BASE, { copyGroupsFrom: peer });
+    await expect(call).rejects.toThrow(/the user given in copyGroupsFrom/);
+    await expect(call).rejects.not.toThrow(new RegExp(`${peer}|${TEMPLATE_ID}`));
     expect(calledEndpoint(fetchMock, '/api/AddUser')).toBe(false);
   });
 
@@ -342,6 +346,128 @@ describe('CippService createUser onboarding options', () => {
     expect(logs).not.toContain(TENANT);
   });
 
+  it.each([jsonResponse([]), errorResponse(403, peer + TEMPLATE_ID), jsonResponse([{ id: 'invalid', userPrincipalName: peer }])])(
+    'redacts copy source resolution failures (case %#)', async (response) => {
+      const fetchMock = mockCipp();
+      fetchMock.mockResolvedValue(response);
+      const call = svc.createUser(TENANT, BASE, { copyGroupsFrom: peer });
+      await expect(call).rejects.toThrow(/Nothing was created or scheduled.*copyGroupsFrom/);
+      await expect(call).rejects.not.toThrow(new RegExp(`${peer}|${TEMPLATE_ID}|invalid`));
+      expect(calledEndpoint(fetchMock, '/api/AddUser')).toBe(false);
+    }
+  );
+
+  it('keeps only HTTP statuses from failed group lookups', async () => {
+    const fetchMock = mockCipp(undefined, [], endpoint =>
+      errorResponse(endpoint.startsWith('groups/') ? 403 : 502, 'private ' + peer + TEMPLATE_ID));
+    const call = svc.createUser(TENANT, BASE, { groupIds: [GROUP_ID], copyGroupsFrom: peer });
+    await expect(call).rejects.toThrow(`${GROUP_ID} (HTTP 403)`);
+    await expect(call).rejects.toThrow('the user given in copyGroupsFrom (HTTP 502)');
+    await expect(call).rejects.not.toThrow(new RegExp(`private|https:|${peer}|${TEMPLATE_ID}`));
+    expect(calledEndpoint(fetchMock, '/api/AddUser')).toBe(false);
+  });
+
+  const otherSite = SITE_URL + 'Other';
+  it.each([
+    { role: 'Owners' as const, scheduledTime: '2099-01-01T09:00:00Z' },
+    { role: 'Members' as const, scheduledTime: undefined },
+    { role: undefined, scheduledTime: undefined },
+  ])('refuses privileged SharePoint groups for $role', async ({ role, scheduledTime }) => {
+    const fetchMock = mockCipp(undefined, [
+      { webUrl: otherSite, rootWebTemplate: 'gRoUp', groupId: SITE_GROUP_ID },
+    ], () => jsonResponse({ Results: [{ ...privileged, id: SITE_GROUP_ID }], Metadata: {} }));
+    const call = svc.createUser(TENANT, BASE, { sharePointSites: [otherSite], sharePointSiteRole: role, scheduledTime });
+    await expect(call).rejects.toThrow(/Role-assignable.*Admins/);
+    expect(queryOf(fetchMock, '/api/ListGraphRequest').get('Endpoint')).toBe(`groups/${SITE_GROUP_ID}`);
+    expect(calledEndpoint(fetchMock, '/api/AddUser')).toBe(false);
+  });
+
+  it('checks a safe site without adding it to AddToGroups', async () => {
+    const fetchMock = mockCipp();
+    await svc.createUser(TENANT, BASE, { sharePointSites: [SITE_URL] });
+    expect(queryOf(fetchMock, '/api/ListGraphRequest').get('Endpoint')).toBe(`groups/${SITE_GROUP_ID}`);
+    const body = bodyOf(fetchMock, '/api/AddUser');
+    expect(body).not.toHaveProperty('AddToGroups');
+    expect(body.sharePointSites).toEqual([
+      { value: SITE_URL, addedFields: { rootWebTemplate: 'Group', ownerPrincipalName: SITE_GROUP_ID } },
+    ]);
+  });
+
+  it.each([
+    { sharePointSites: [SITE_URL], sharePointSiteRole: 'Visitors' as const },
+    { sharePointSites: ['https://contoso.sharepoint.com/sites/News'], sharePointSiteRole: 'Owners' as const },
+  ])('skips Graph for native site grants %j', async (options) => {
+    const fetchMock = mockCipp();
+    await svc.createUser(TENANT, BASE, options);
+    expect(calledEndpoint(fetchMock, '/api/ListGraphRequest')).toBe(false);
+    expect(calledEndpoint(fetchMock, '/api/AddUser')).toBe(true);
+  });
+
+  it.each([
+    { rootWebTemplate: 'Group', ownerPrincipalName: peer, groupId: '00000000-0000-0000-0000-000000000000' },
+    { rootWebTemplate: 'Group' }, { rootWebTemplate: 'Unknown' }, {},
+  ])('refuses unresolved site groups %j without looking up owner mail', async (site) => {
+    const fetchMock = mockCipp(undefined, [{ webUrl: otherSite, ...site }]);
+    const call = svc.createUser(TENANT, BASE, { sharePointSites: [otherSite] });
+    await expect(call).rejects.toThrow(/Nothing was created or scheduled.*SharePoint.*allowRoleAssignableGroups/);
+    await expect(call).rejects.not.toThrow(peer);
+    expect(calledEndpoint(fetchMock, '/api/ListGraphRequest')).toBe(false);
+    expect(calledEndpoint(fetchMock, '/api/AddUser')).toBe(false);
+  });
+
+  it('refuses ambiguous site matches before choosing a group', async () => {
+    const fetchMock = mockCipp(undefined, [{ webUrl: SITE_URL + '/', rootWebTemplate: 'Group', groupId: GROUP_ID }]);
+    await expect(svc.createUser(TENANT, BASE, { sharePointSites: [SITE_URL] })).rejects.toThrow(/unique SharePoint site/);
+    expect(calledEndpoint(fetchMock, '/api/AddUser')).toBe(false);
+  });
+
+  it('retains only the HTTP status when the site lookup fails', async () => {
+    const fetchMock = mockCipp();
+    fetchMock.mockResolvedValueOnce(errorResponse(403, SITE_URL + peer));
+    const call = svc.createUser(TENANT, BASE, { sharePointSites: [SITE_URL] });
+    await expect(call).rejects.toThrow(/Nothing was created or scheduled.*HTTP 403/);
+    await expect(call).rejects.not.toThrow(/https:|@/);
+    expect(calledEndpoint(fetchMock, '/api/AddUser')).toBe(false);
+  });
+
+  it('refuses a failed site group check before scheduling', async () => {
+    const fetchMock = mockCipp(undefined, [], () => errorResponse(403, peer));
+    const call = svc.createUser(TENANT, BASE, { sharePointSites: [SITE_URL], scheduledTime: '2099-01-01T09:00:00Z' });
+    await expect(call).rejects.toThrow(`${SITE_GROUP_ID} (HTTP 403)`);
+    await expect(call).rejects.not.toThrow(peer);
+    expect(calledEndpoint(fetchMock, '/api/AddUser')).toBe(false);
+  });
+
+  it('audits only known group IDs when opting into SharePoint fallbacks', async () => {
+    const info = jest.spyOn(logger, 'info');
+    const fetchMock = mockCipp(undefined, [{ webUrl: otherSite, rootWebTemplate: 'Group', ownerPrincipalName: peer }]);
+    await svc.createUser(TENANT, BASE, {
+      sharePointSites: [SITE_URL, otherSite], groupIds: [GROUP_ID], allowRoleAssignableGroups: true,
+    });
+    expect(info.mock.calls).toEqual([[audit, { groupIds: [GROUP_ID, SITE_GROUP_ID] }]]);
+    expect(calledEndpoint(fetchMock, '/api/ListGraphRequest')).toBe(false);
+    expect(bodyOf(fetchMock, '/api/AddUser').sharePointSites).toContainEqual({
+      value: otherSite, addedFields: { rootWebTemplate: 'Group', ownerPrincipalName: peer },
+    });
+  });
+
+  it.each(['addToGroups', 'CopyFrom', 'SharePointSites', 'sharePointSiteRole', 'TenantFilter'])(
+    'refuses raw %s in userData', async (key) => {
+      const fetchMock = mockCipp();
+      await expect(svc.createUser(TENANT, { ...BASE, [key]: [{ value: GROUP_ID }] })).rejects.toThrow(/raw CIPP/);
+      expect(fetchMock).not.toHaveBeenCalled();
+    }
+  );
+
+  it('does not forward raw CIPP assignments from MCP arguments', async () => {
+    const fetchMock = mockCipp();
+    await new CippToolHandler(svc, logger).handleToolCall('cipp_create_user', {
+      tenantFilter: TENANT, ...BASE, AddToGroups: [{ value: GROUP_ID }], copyFrom: { value: TEMPLATE_ID }, SharePointSites: [],
+    });
+    const body = bodyOf(fetchMock, '/api/AddUser');
+    expect(Object.keys(body).join(' ')).not.toMatch(/AddToGroups|copyFrom|sharePointSites/i);
+  });
+
   it('maps every onboarding option to the field CIPP reads', async () => {
     const fetchMock = mockCipp();
     await svc.createUser(TENANT, { ...BASE, password: PASSWORD }, {
@@ -395,7 +521,7 @@ describe('CippService createUser onboarding options', () => {
     const fetchMock = mockCipp(undefined, [
       { webUrl: site, rootWebTemplate: 'Group', ownerPrincipalName: '0A1B2C3D4E5F60718293A4B5C6D7E8F9' },
     ]);
-    await svc.createUser(TENANT, BASE, { sharePointSites: [site] });
+    await svc.createUser(TENANT, BASE, { sharePointSites: [site], allowRoleAssignableGroups: true });
     expect(bodyOf(fetchMock, '/api/AddUser').sharePointSites).toEqual([
       { value: site, addedFields: { rootWebTemplate: 'Group' } },
     ]);
@@ -424,7 +550,7 @@ describe('CippService createUser onboarding options', () => {
     ['a list passed as a string', TENANT, {}, { aliases: 'a@contoso.com' }, /aliases/],
     ['an alias containing whitespace', TENANT, {}, { aliases: ['a@contoso.com b@contoso.com'] }, /aliases/],
     ['allTenants', 'AllTenants', {}, {}, /allTenants/],
-    ['an unknown SharePoint site', TENANT, {}, { sharePointSites: ['https://contoso.sharepoint.com/sites/Nope'] }, /Nope/],
+    ['an unknown SharePoint site', TENANT, {}, { sharePointSites: ['https://contoso.sharepoint.com/sites/Nope'] }, /unique SharePoint site/],
     ['a site role without sites', TENANT, {}, { sharePointSiteRole: 'Owners' }, /sharePointSites/],
     ['an unknown site role', TENANT, {}, { sharePointSites: [SITE_URL], sharePointSiteRole: 'Admins' }, /Owners/],
     ['an unresolvable manager', TENANT, {}, { managerId: 'ghost@contoso.com' }, /ghost@contoso.com/],

@@ -1409,6 +1409,10 @@ export class CippHttpError extends McpError {
   }
 }
 
+function httpStatusSuffix(error: unknown): string {
+  return error instanceof CippHttpError && Number.isInteger(error.status) ? ` (HTTP ${error.status})` : '';
+}
+
 const GRAPH_NOT_FOUND_CODE = 'Request_ResourceNotFound';
 const GRAPH_NOT_FOUND_TEXT = /Resource '[^']*' does not exist or one of its queried reference-property objects are not present/i;
 
@@ -2053,6 +2057,11 @@ export class CippService {
     options: OnboardingOptions
   ): Promise<PreparedCreateUser> {
     const { userPrincipalName, ...rest } = userData;
+    // PowerShell reads these keys case-insensitively. Only validated options
+    // may supply group assignments, and checks must target the same tenant.
+    if (Object.keys(rest).some((key) => /^(tenantFilter|AddToGroups|copyFrom|sharePointSites|sharePointSiteRole)$/i.test(key))) {
+      throw new McpError(ErrorCode.InvalidParams, 'Use the tenant and onboarding arguments instead of raw CIPP fields.');
+    }
 
     if (typeof userPrincipalName !== 'string' || !userPrincipalName.includes('@')) {
       throw new McpError(
@@ -2159,51 +2168,67 @@ export class CippService {
       );
       body.setManager = { value: manager.id };
     }
-    let copySource: { id: string; name: string } | undefined;
+    let copySourceId: string | undefined;
     if (nonEmpty(options.copyGroupsFrom)) {
       const name = options.copyGroupsFrom.trim();
-      const { id } = await this.resolveUserIdentity(
-        tenantFilter,
-        name,
-        'Nothing was created: CIPP copies no groups, and reports no error, when the user to copy from does not exist.'
-      );
-      if (!isGuid(id) || (isGuid(name) && name.toLowerCase() !== id.toLowerCase())) {
-        throw new McpError(
-          ErrorCode.InvalidParams,
-          `Could not resolve copyGroupsFrom "${name}". Nothing was created or scheduled.`
-        );
+      const refusal = 'Nothing was created or scheduled. Could not resolve the user given in copyGroupsFrom';
+      try {
+        const { id } = await this.resolveUserIdentity(tenantFilter, name, refusal);
+        if (isGuid(id) && (!isGuid(name) || name.toLowerCase() === id.toLowerCase())) {
+          copySourceId = id;
+        }
+      } catch (error) {
+        throw new McpError(ErrorCode.InvalidParams, refusal + httpStatusSuffix(error) + '.');
       }
-      copySource = { id, name };
-      body.copyFrom = { value: id };
+      if (!copySourceId) throw new McpError(ErrorCode.InvalidParams, refusal + '.');
+      body.copyFrom = { value: copySourceId };
     }
-    if (!allowRoleGroups && (groupIds.length > 0 || copySource)) {
-      await this.checkOnboardingGroups(tenantFilter, groupIds, copySource);
-    }
+
+    const assignmentIds = new Set(groupIds);
     if (sharePointSites.length > 0) {
-      body.sharePointSites = await this.resolveSharePointSites(tenantFilter, sharePointSites);
+      const sites = await this.resolveSharePointSites(tenantFilter, sharePointSites);
+      // CIPP grants Visitors and communication site roles through SharePoint
+      // REST. Treat unfamiliar templates as potentially group-backed.
+      if (options.sharePointSiteRole !== 'Visitors') {
+        for (const { addedFields } of sites) {
+          const { rootWebTemplate, ownerPrincipalName } = addedFields;
+          if (typeof rootWebTemplate === 'string' && /^communication( site)?$/i.test(rootWebTemplate)) continue;
+          if (typeof ownerPrincipalName === 'string' && isGuid(ownerPrincipalName)) {
+            assignmentIds.add(ownerPrincipalName);
+          } else if (!allowRoleGroups) {
+            throw new McpError(ErrorCode.InvalidParams,
+              'Nothing was created or scheduled. Cannot verify a SharePoint group without its group ID. ' +
+              'Set allowRoleAssignableGroups to true only if this access is intended.');
+          }
+        }
+      }
+      body.sharePointSites = sites;
       if (options.sharePointSiteRole !== undefined) {
         body.sharePointSiteRole = { value: options.sharePointSiteRole };
       }
     }
 
+    if (!allowRoleGroups) {
+      await this.checkOnboardingGroups(tenantFilter, assignmentIds, copySourceId);
+    }
+
     const scheduledFor = scheduled !== undefined ? new Date(scheduled * 1000).toISOString() : undefined;
     if (allowRoleGroups) {
-      const auditIds = new Set(groupIds);
       let copiedGroupsIncomplete = false;
-      if (copySource) {
+      if (copySourceId) {
         const { rows, complete } = await this.readOnboardingGroups(
-          tenantFilter, `users/${copySource.id}/memberOf/microsoft.graph.group`
+          tenantFilter, `users/${copySourceId}/memberOf/microsoft.graph.group`
         );
         copiedGroupsIncomplete = !complete;
         for (const row of rows) {
           const { id, CippStatus } = asRecord(row);
-          if (typeof id === 'string' && GUID_RE.test(id)) auditIds.add(id);
+          if (typeof id === 'string' && GUID_RE.test(id)) assignmentIds.add(id);
           else copiedGroupsIncomplete = true;
           if (CippStatus !== undefined && CippStatus !== 'Good') copiedGroupsIncomplete = true;
         }
       }
       this.logger.info('cipp_create_user allowRoleAssignableGroups enabled', {
-        groupIds: [...auditIds],
+        groupIds: [...assignmentIds],
         ...(copiedGroupsIncomplete ? { copiedGroupsIncomplete: true } : {}),
       });
     }
@@ -2217,7 +2242,7 @@ export class CippService {
 
   private async readOnboardingGroups(
     tenantFilter: string, endpoint: string
-  ): Promise<{ rows: unknown[]; complete: boolean }> {
+  ): Promise<{ rows: unknown[]; complete: boolean; statusSuffix?: string }> {
     try {
       const response = await this.request<{ Results?: unknown; Metadata?: Record<string, unknown> }>(
         'GET', 'ListGraphRequest', { tenantFilter, Endpoint: endpoint, $select: 'id,displayName,isAssignableToRole' }
@@ -2229,23 +2254,23 @@ export class CippService {
         (metadata.Queued === undefined || metadata.Queued === false) && metadata.nextLink == null;
       // PowerShell can serialize an empty membership collection as [null].
       return { rows: rows.length === 1 && rows[0] === null ? [] : rows, complete };
-    } catch {
-      return { rows: [], complete: false };
+    } catch (error) {
+      return { rows: [], complete: false, statusSuffix: httpStatusSuffix(error) };
     }
   }
 
   private async checkOnboardingGroups(
     tenantFilter: string,
-    groupIds: string[],
-    source?: { id: string; name: string }
+    groupIds: Set<string>,
+    sourceId?: string
   ): Promise<void> {
     const blocked = new Set<string>();
     const unknown = new Set<string>();
 
     const check = async (endpoint: string, target: string, expectedId?: string) => {
-      const { rows, complete } = await this.readOnboardingGroups(tenantFilter, endpoint);
+      const { rows, complete, statusSuffix = '' } = await this.readOnboardingGroups(tenantFilter, endpoint);
       if (!complete || (expectedId && rows.length !== 1)) {
-        unknown.add(target);
+        unknown.add(target + statusSuffix);
         return;
       }
 
@@ -2272,8 +2297,8 @@ export class CippService {
     };
 
     for (const id of groupIds) await check(`groups/${id}`, id, id);
-    if (source) {
-      await check(`users/${source.id}/memberOf/microsoft.graph.group`, `copyGroupsFrom "${source.name}" (${source.id})`);
+    if (sourceId) {
+      await check(`users/${sourceId}/memberOf/microsoft.graph.group`, 'the user given in copyGroupsFrom');
     }
     if (blocked.size || unknown.size) {
       const reasons = [];
@@ -2299,17 +2324,24 @@ export class CippService {
     urls: string[]
   ): Promise<Array<{ value: string; addedFields: Record<string, unknown> }>> {
     const normalise = (url: string) => url.trim().replace(/\/+$/, '').toLowerCase();
-    const rows = objectRows(
-      await this.request<unknown>('GET', 'ListSites', { TenantFilter: tenantFilter, Type: 'SharePointSiteUsage' })
-    );
+    let rows: Record<string, unknown>[];
+    try {
+      rows = objectRows(
+        await this.request<unknown>('GET', 'ListSites', { TenantFilter: tenantFilter, Type: 'SharePointSiteUsage' })
+      );
+    } catch (error) {
+      throw new McpError(ErrorCode.InvalidParams,
+        `Nothing was created or scheduled. Could not resolve SharePoint sites${httpStatusSuffix(error)}.`);
+    }
     return urls.map((url) => {
-      const site = rows.find((r) => typeof r.webUrl === 'string' && normalise(r.webUrl) === normalise(url));
-      if (!site) {
+      const matches = rows.filter((r) => typeof r.webUrl === 'string' && normalise(r.webUrl) === normalise(url));
+      if (matches.length !== 1) {
         throw new McpError(
           ErrorCode.InvalidParams,
-          `SharePoint site "${url}" was not found in ${tenantFilter}. Nothing was created. Pass the site's full URL.`
+          'Nothing was created or scheduled. Could not resolve a unique SharePoint site. Pass the full site URL.'
         );
       }
+      const [site] = matches;
       const groupId =
         typeof site.groupId === 'string' && GUID_RE.test(site.groupId) && !/^[0-]+$/.test(site.groupId)
           ? site.groupId
