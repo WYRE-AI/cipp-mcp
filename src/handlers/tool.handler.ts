@@ -34,6 +34,15 @@ function redactPassword(args: Record<string, unknown>): Record<string, unknown> 
   return args.password === undefined ? args : { ...args, password: '(redacted)' };
 }
 
+export function toolErrorLogMetadata(name: string, error: unknown, fallback: unknown = error) {
+  if (name === 'cipp_list_message_trace') return undefined;
+  if (name === 'cipp_create_user') {
+    return error && typeof error === 'object' && 'code' in error && typeof error.code === 'number'
+      ? { code: error.code } : undefined;
+  }
+  return fallback;
+}
+
 export class CippToolHandler {
   private cippService: CippService;
   private logger: Logger;
@@ -58,7 +67,10 @@ export class CippToolHandler {
 
   async handleToolCall(name: string, args: Record<string, unknown>): Promise<McpToolResult> {
     const isMessageTrace = name === 'cipp_list_message_trace';
-    this.logger.debug(`Dispatching tool call: ${name}`, isMessageTrace ? messageTraceLogMetadata(args) : { args: redactPassword(args) });
+    this.logger.debug(`Dispatching tool call: ${name}`,
+      name === 'cipp_create_user' ? { argKeys: Object.keys(args) } :
+        isMessageTrace ? messageTraceLogMetadata(args) : { args: redactPassword(args) }
+    );
 
     try {
       let result: unknown;
@@ -609,7 +621,7 @@ export class CippToolHandler {
         throw error;
       }
       const message = error instanceof Error ? error.message : String(error);
-      this.logger.error(`Tool call failed: ${name}`, isMessageTrace ? undefined : { error: message });
+      this.logger.error(`Tool call failed: ${name}`, toolErrorLogMetadata(name, error, { error: message }));
       throw new McpError(ErrorCode.InternalError, `Tool ${name} failed: ${message}`);
     }
   }

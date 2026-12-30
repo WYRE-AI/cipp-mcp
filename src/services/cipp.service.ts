@@ -1691,17 +1691,23 @@ export class CippService {
 
     // Trace errors can echo message identifiers, addresses and other search fields.
     const isMessageTrace = path === 'ListMessageTrace';
+    // Onboarding lookups include user identities in queries and may echo them in errors.
+    const groupLookup = path === 'ListGraphRequest' && typeof params?.Endpoint === 'string' &&
+      (params.Endpoint.startsWith('groups/') || params.Endpoint.startsWith('users/'));
+    const sensitive = groupLookup || ['ListUsers', 'ListSites', 'AddUser'].includes(path);
+    const logUrl = sensitive ? url.origin + url.pathname : url.toString();
+    const hideErrorDetails = sensitive || isMessageTrace;
     const send = async (bearer: string): Promise<Response> => {
       const headers: Record<string, string> = {
         Authorization: `Bearer ${bearer}`,
         'Content-Type': 'application/json',
       };
-      this.logger.debug('CIPP API request', { method, url: url.toString() });
+      this.logger.debug('CIPP API request', { method, url: logUrl });
       try {
         return await fetch(url.toString(), { ...requestInit, headers });
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
-        this.logger.error('CIPP API network error', { method, url: url.toString(), error: isMessageTrace ? undefined : message });
+        this.logger.error('CIPP API network error', { method, url: logUrl, error: hideErrorDetails ? undefined : message });
         throw new McpError(
           ErrorCode.InternalError,
           isMessageTrace
@@ -1746,7 +1752,7 @@ export class CippService {
       this.tokenProvider!.clearPinnedScope();
       this.logger.warn('CIPP rejected the access token with HTTP 401; retrying once with the other scope', {
         method,
-        url: url.toString(),
+        url: logUrl,
         scope: fallbackScope,
       });
       const alternateBearer = await this.tokenProvider!.getAccessTokenForScope(fallbackScope);
@@ -1767,9 +1773,9 @@ export class CippService {
       }
       this.logger.error('CIPP API HTTP error', {
         method,
-        url: url.toString(),
+        url: logUrl,
         status: response.status,
-        body: isMessageTrace ? undefined : responseBody,
+        body: hideErrorDetails ? undefined : responseBody,
       });
       const fallbackNote =
         retriedAlternate && response.status === 401
@@ -1792,7 +1798,7 @@ export class CippService {
       // The connection can drop after the status line, with the request already
       // applied upstream. Same class and prefix as a failed send.
       const message = err instanceof Error ? err.message : String(err);
-      this.logger.error('CIPP API network error reading response body', { method, url: url.toString(), error: isMessageTrace ? undefined : message });
+      this.logger.error('CIPP API network error reading response body', { method, url: logUrl, error: hideErrorDetails ? undefined : message });
       throw new McpError(
         ErrorCode.InternalError,
         isMessageTrace
@@ -2180,11 +2186,52 @@ export class CippService {
       }
     }
 
+    const scheduledFor = scheduled !== undefined ? new Date(scheduled * 1000).toISOString() : undefined;
+    if (allowRoleGroups) {
+      const auditIds = new Set(groupIds);
+      let copiedGroupsIncomplete = false;
+      if (copySource) {
+        const { rows, complete } = await this.readOnboardingGroups(
+          tenantFilter, `users/${copySource.id}/memberOf/microsoft.graph.group`
+        );
+        copiedGroupsIncomplete = !complete;
+        for (const row of rows) {
+          const { id, CippStatus } = asRecord(row);
+          if (typeof id === 'string' && GUID_RE.test(id)) auditIds.add(id);
+          else copiedGroupsIncomplete = true;
+          if (CippStatus !== undefined && CippStatus !== 'Good') copiedGroupsIncomplete = true;
+        }
+      }
+      this.logger.info('cipp_create_user allowRoleAssignableGroups enabled', {
+        groupIds: [...auditIds],
+        ...(copiedGroupsIncomplete ? { copiedGroupsIncomplete: true } : {}),
+      });
+    }
+
     return {
       userPrincipalName,
-      ...(scheduled !== undefined ? { scheduledFor: new Date(scheduled * 1000).toISOString() } : {}),
+      ...(scheduledFor !== undefined ? { scheduledFor } : {}),
       body,
     };
+  }
+
+  private async readOnboardingGroups(
+    tenantFilter: string, endpoint: string
+  ): Promise<{ rows: unknown[]; complete: boolean }> {
+    try {
+      const response = await this.request<{ Results?: unknown; Metadata?: Record<string, unknown> }>(
+        'GET', 'ListGraphRequest', { tenantFilter, Endpoint: endpoint, $select: 'id,displayName,isAssignableToRole' }
+      );
+      const rows = response?.Results;
+      const metadata = response?.Metadata;
+      if (!Array.isArray(rows)) return { rows: [], complete: false };
+      const complete = !!metadata && typeof metadata === 'object' && !Array.isArray(metadata) &&
+        (metadata.Queued === undefined || metadata.Queued === false) && metadata.nextLink == null;
+      // PowerShell can serialize an empty membership collection as [null].
+      return { rows: rows.length === 1 && rows[0] === null ? [] : rows, complete };
+    } catch {
+      return { rows: [], complete: false };
+    }
   }
 
   private async checkOnboardingGroups(
@@ -2196,31 +2243,11 @@ export class CippService {
     const unknown = new Set<string>();
 
     const check = async (endpoint: string, target: string, expectedId?: string) => {
-      let response: { Results?: unknown; Metadata?: Record<string, unknown> } | null;
-      try {
-        response = await this.request<typeof response>('GET', 'ListGraphRequest', {
-          tenantFilter,
-          Endpoint: endpoint,
-          $select: 'id,displayName,isAssignableToRole',
-        });
-      } catch {
+      const { rows, complete } = await this.readOnboardingGroups(tenantFilter, endpoint);
+      if (!complete || (expectedId && rows.length !== 1)) {
         unknown.add(target);
         return;
       }
-      const rows = response?.Results;
-      const metadata = response?.Metadata;
-      if (
-        !Array.isArray(rows) ||
-        !metadata || typeof metadata !== 'object' || Array.isArray(metadata) ||
-        (metadata.Queued !== undefined && metadata.Queued !== false) ||
-        metadata.nextLink != null ||
-        (expectedId && rows.length !== 1)
-      ) {
-        unknown.add(target);
-        return;
-      }
-      // PowerShell can serialize an empty membership collection as [null].
-      if (!expectedId && rows.length === 1 && rows[0] === null) return;
 
       for (const row of rows) {
         const { id, displayName, CippStatus, isAssignableToRole } = asRecord(row);
@@ -2377,7 +2404,7 @@ export class CippService {
       }
 
       const delay = delays[attempt - 1];
-      this.logger.debug('User not yet visible in ListUsers; retrying', { tenantFilter, attempt, delayMs: delay });
+      this.logger.debug('User not yet visible in ListUsers; retrying', { attempt, delayMs: delay });
       await this.sleep(delay);
     }
   }

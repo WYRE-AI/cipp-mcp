@@ -1,6 +1,6 @@
 import { McpError } from '@modelcontextprotocol/sdk/types.js';
 import { CippService } from '../src/services/cipp.service.js';
-import { CippToolHandler } from '../src/handlers/tool.handler.js';
+import { CippToolHandler, toolErrorLogMetadata } from '../src/handlers/tool.handler.js';
 import { Logger } from '../src/utils/logger.js';
 import { bodyOf, calledEndpoint, errorResponse, queryOf, withNoLookupDelay } from './helpers.js';
 
@@ -277,16 +277,69 @@ describe('CippService createUser onboarding options', () => {
     expect(calledEndpoint(fetchMock, '/api/AddUser')).toBe(false);
   });
 
-  it('passes explicit opt-in through the tool and keeps it local', async () => {
-    const fetchMock = mockCipp();
+  const audit = 'cipp_create_user allowRoleAssignableGroups enabled';
+
+  it('audits only direct and copied IDs before AddUser and keeps the opt-in local', async () => {
+    const info = jest.spyOn(logger, 'info');
+    const debug = jest.spyOn(logger, 'debug');
+    const fetchMock = mockCipp(undefined, [], () => jsonResponse({
+      Results: [{ ...privileged, id: copiedId }], Metadata: {},
+    }));
     const result = await new CippToolHandler(svc, logger).handleToolCall('cipp_create_user', {
       tenantFilter: TENANT, ...BASE, groupIds: [GROUP_ID], copyGroupsFrom: peer, allowRoleAssignableGroups: true,
     });
     expect(result.isError).toBeFalsy();
-    expect(calledEndpoint(fetchMock, '/api/ListGraphRequest')).toBe(false);
+    expect(info.mock.calls).toEqual([[audit, { groupIds: [GROUP_ID, copiedId] }]]);
+    expect(info.mock.invocationCallOrder[0]).toBeLessThan(fetchMock.mock.invocationCallOrder[2]);
+    expect(queryOf(fetchMock, '/api/ListGraphRequest').get('Endpoint')).toBe(
+      `users/${TEMPLATE_ID}/memberOf/microsoft.graph.group`
+    );
+    expect(queryOf(fetchMock, '/api/ListGraphRequest').get('$select')).toBe('id,displayName,isAssignableToRole');
+    for (const value of [TENANT, BASE.displayName, TEMPLATE_ID, 'Admins', 'Generated1!']) {
+      expect(JSON.stringify(debug.mock.calls)).not.toContain(value);
+    }
     const body = bodyOf(fetchMock, '/api/AddUser');
     expect(body).toMatchObject({ AddToGroups: [{ value: GROUP_ID }], copyFrom: { value: TEMPLATE_ID } });
     expect(body).not.toHaveProperty('allowRoleAssignableGroups');
+  });
+
+  it.each([{ groupIds: [] }, { groupIds: [GROUP_ID] }])('audits opt-in without a copy source (%j)', async ({ groupIds }) => {
+    const info = jest.spyOn(logger, 'info');
+    const fetchMock = mockCipp();
+    await svc.createUser(TENANT, BASE, { allowRoleAssignableGroups: true, groupIds });
+    expect(info.mock.calls).toEqual([[audit, { groupIds }]]);
+    expect(calledEndpoint(fetchMock, '/api/ListGraphRequest')).toBe(false);
+  });
+
+  it('does not audit absent, false or invalidated opt-ins', async () => {
+    const info = jest.spyOn(logger, 'info');
+    mockCipp();
+    for (const allowRoleAssignableGroups of [undefined, false]) {
+      await svc.createUser(TENANT, BASE, { groupIds: [GROUP_ID], allowRoleAssignableGroups });
+    }
+    await expect(svc.createUser(TENANT, BASE, {
+      allowRoleAssignableGroups: true, sharePointSites: [SITE_URL + 'Missing'],
+    })).rejects.toThrow();
+    expect(info).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { response: errorResponse(403, peer + TEMPLATE_ID), known: [GROUP_ID] },
+    { response: jsonResponse({ Results: [{ id: copiedId }], Metadata: { nextLink: peer } }), known: [GROUP_ID, copiedId] },
+    { response: jsonResponse({ Results: [{ id: copiedId }, { id: peer }], Metadata: {} }), known: [GROUP_ID, copiedId] },
+  ])('audits known IDs and continues after incomplete membership lookup %#', async ({ response, known }) => {
+    const info = jest.spyOn(logger, 'info');
+    const error = jest.spyOn(logger, 'error').mockImplementation(() => {});
+    const debug = jest.spyOn(logger, 'debug');
+    mockCipp(undefined, [], () => response);
+    const result = await svc.createUser(TENANT, BASE, {
+      allowRoleAssignableGroups: true, groupIds: [GROUP_ID], copyGroupsFrom: peer,
+    });
+    expect(result.status).toBe('created');
+    expect(info.mock.calls).toEqual([[audit, { groupIds: known, copiedGroupsIncomplete: true }]]);
+    const logs = JSON.stringify([debug.mock.calls, error.mock.calls]);
+    expect(logs).not.toContain(TEMPLATE_ID);
+    expect(logs).not.toContain(TENANT);
   });
 
   it('maps every onboarding option to the field CIPP reads', async () => {
@@ -504,7 +557,31 @@ describe('CippService createUser onboarding options', () => {
     expect(body.setManager).toEqual({ value: MANAGER_ID });
     expect(body.mobilePhone).toBe('+1 555 0100');
     expect(body.password).toBe(PASSWORD);
-    expect(JSON.stringify(debug.mock.calls)).not.toContain(PASSWORD);
+    expect(debug.mock.calls).toEqual([
+      ['Dispatching tool call: cipp_create_user', {
+        argKeys: ['tenantFilter', 'displayName', 'userPrincipalName', 'password', 'managerId', 'mobilePhone'],
+      }],
+      ['CIPP API request', { method: 'GET', url: 'https://cipp.example/api/ListUsers' }],
+      ['CIPP API request', { method: 'POST', url: 'https://cipp.example/api/AddUser' }],
+    ]);
+  });
+
+  it('keeps AddUser error details available to callers and out of service and transport logs', async () => {
+    const error = jest.spyOn(logger, 'error').mockImplementation(() => {});
+    mockCipp(() => errorResponse(400, JSON.stringify(CREATED)));
+    const call = new CippToolHandler(svc, logger).handleToolCall('cipp_create_user', { tenantFilter: TENANT, ...BASE });
+    await expect(call).rejects.toThrow('Generated1!');
+    const thrown = await call.catch(err => err);
+    expect(toolErrorLogMetadata('cipp_create_user', thrown)).toEqual({ code: thrown.code });
+    expect(JSON.stringify(error.mock.calls)).not.toMatch(/Generated1|alice|contoso/);
+  });
+
+  it('keeps unexpected error text out of handler logs', async () => {
+    const error = jest.spyOn(logger, 'error').mockImplementation(() => {});
+    jest.spyOn(svc, 'createUser').mockRejectedValue(new Error('Generated1!'));
+    const call = new CippToolHandler(svc, logger).handleToolCall('cipp_create_user', { tenantFilter: TENANT, ...BASE });
+    await expect(call).rejects.toThrow('Generated1!');
+    expect(error.mock.calls).toEqual([['Tool call failed: cipp_create_user', undefined]]);
   });
 
   it('omits an absent password from the tool call', async () => {

@@ -15,7 +15,7 @@ import { CippService } from '../services/cipp.service.js';
 import { Logger } from '../utils/logger.js';
 import { McpServerConfig } from '../types/index.js';
 import { EnvironmentConfig, parseCredentialsFromHeaders } from '../utils/config.js';
-import { CippToolHandler } from '../handlers/tool.handler.js';
+import { CippToolHandler, toolErrorLogMetadata } from '../handlers/tool.handler.js';
 import { verifyS2sHeader, S2S_HEADER } from '../s2s-verify.js';
 
 // Conduit service-to-service auth (gateway#377 parity). Read when the HTTP
@@ -217,7 +217,7 @@ Tool categories:
           isError: result.isError,
         };
       } catch (error) {
-        this.logger.error(`Failed to call tool ${request.params.name}:`, request.params.name === 'cipp_list_message_trace' ? undefined : error);
+        this.logger.error(`Failed to call tool ${request.params.name}:`, toolErrorLogMetadata(request.params.name, error));
         const message = error instanceof Error ? error.message : 'Unknown error';
         return {
           content: [{ type: 'text', text: message }],
@@ -384,7 +384,7 @@ Tool categories:
             );
             return { content: result.content, isError: result.isError };
           } catch (error) {
-            this.logger.error(`Failed to call tool ${request.params.name}:`, request.params.name === 'cipp_list_message_trace' ? undefined : error);
+            this.logger.error(`Failed to call tool ${request.params.name}:`, toolErrorLogMetadata(request.params.name, error));
             const message = error instanceof Error ? error.message : 'Unknown error';
             return {
               content: [{ type: 'text', text: message }],
