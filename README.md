@@ -4,7 +4,7 @@ MCP (Model Context Protocol) server for [CIPP](https://github.com/CyberDrain/CIP
 
 ## Features
 
-- **54 tools** across 13 categories
+- **55 tools** across 13 categories
 - Tenant, user, group, and mailbox management
 - Mailbox and online-archive size reporting, per tenant or per user
 - Per-user Entra ID sign-in logs (status, location, Conditional Access, MFA)
@@ -152,7 +152,7 @@ Add to your `claude_desktop_config.json`:
 | Category | Tools |
 |---|---|
 | Tenants | list_tenants, get_tenant_details |
-| Users | list_users, create_user, edit_user, disable_user, reset_password, reset_mfa, revoke_sessions, offboard_user, bec_check, list_mfa_users, list_user_devices, list_user_groups, list_user_signin_logs |
+| Users | list_users, create_user, list_user_templates, edit_user, disable_user, reset_password, reset_mfa, revoke_sessions, offboard_user, bec_check, list_mfa_users, list_user_devices, list_user_groups, list_user_signin_logs |
 | Groups | list_groups, create_group, list_group_members, add_group_member, remove_group_member |
 | Mailboxes | list_mailboxes, list_message_trace, list_mailbox_permissions, list_trusted_blocked_senders, list_mailbox_usage, get_mailbox_usage, set_out_of_office, set_email_forwarding |
 | Security | list_conditional_access_policies, list_named_locations, get_secure_score, list_secure_score_controls |
@@ -164,6 +164,49 @@ Add to your `claude_desktop_config.json`:
 | GDAP | list_gdap_roles, list_gdap_invites |
 | Scheduler | list_scheduled_items, add_scheduled_item |
 | Core | ping, get_version, list_logs |
+
+### Onboarding a user
+
+`create_user` can set up the whole account in one call: licenses, manager,
+groups (listed, or copied from another user), aliases, shared mailboxes and
+calendars, SharePoint sites, and a start time. `list_user_templates` returns the
+new-user templates saved in CIPP. The manager, the user to copy groups from and
+the SharePoint sites are looked up first, so an unknown one is refused before an
+account exists. A wrong license or shared mailbox can still fail after creation.
+
+- **Group checks require `CIPP.Core.Read` on the CIPP API client.** Before creating
+  or scheduling a user, `cipp_create_user` checks `groupIds`, direct memberships
+  of `copyGroupsFrom` and the Entra groups behind SharePoint Owners and Members
+  grants through `ListGraphRequest`. Members is the default. Visitors and
+  communication site grants use SharePoint's own role groups and skip this check.
+  For other or unknown site templates, CIPP must report a nonzero group GUID.
+  An owner email or a later lookup by site URL cannot verify the group in advance.
+  The whole call fails if any group is role-assignable or cannot be verified.
+  Verification errors retain available HTTP status codes and omit copy source
+  identifiers. Only set `allowRoleAssignableGroups: true` when the access is
+  intended. It bypasses all group checks and logs known group IDs at info level.
+  Role-assignable groups can grant Entra admin roles. CIPP reads copied
+  memberships again at execution time, so later membership changes are outside
+  this check. Use explicit `groupIds` to keep a scheduled group list fixed.
+- **Read `status`, not the HTTP code.** `partial` means the account exists and
+  the steps in `failures` did not happen: fix those, do not create the user
+  again. If CIPP crashes or the connection drops partway, the error says the
+  account may already exist.
+- **Shared mailboxes, calendars, SharePoint sites and Exchange groups arrive
+  later.** CIPP schedules them for about 15 minutes after creation, and reports
+  their outcome only in its scheduler.
+- **The response can contain the new password.** Turn on PWPush in CIPP to get a
+  link instead. Without a `password`, CIPP generates one and the user must
+  change it at first sign-in.
+- **A scheduled create is `scheduled_unconfirmed`.** CIPP reports success even
+  when its scheduler rejected the task, which it does when an unfinished task for
+  the same user exists. Check that the task in `list_scheduled_items` has this
+  request's time and options, not an older one's. CIPP hides the generated
+  password in the saved result; use `reset_password` once the account exists. A
+  `password` with `scheduledTime` is refused, because CIPP would keep it readable
+  in the task.
+- `create_user` needs the `Identity.User.ReadWrite` role on the CIPP API client,
+  and `sharePointSites` also needs `Sharepoint.Site.Read`.
 
 ### Editing a user right after creating it
 

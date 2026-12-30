@@ -3,7 +3,7 @@
 
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { McpError, ErrorCode } from '@modelcontextprotocol/sdk/types.js';
-import { CippService, CopilotUsageType, MessageTraceOptions, OutOfOfficeInput } from '../services/cipp.service.js';
+import { CippService, CopilotUsageType, MessageTraceOptions, OnboardingOptions, OutOfOfficeInput } from '../services/cipp.service.js';
 import { Logger } from '../utils/logger.js';
 import { TOOL_DEFINITIONS } from '../mcp/tool.definitions.js';
 
@@ -27,6 +27,27 @@ function messageTraceLogMetadata(args: Record<string, unknown>) {
     hasDateWindow: args.startDate !== undefined || args.endDate !== undefined,
     limit: typeof args.limit === 'number' ? args.limit : undefined,
   };
+}
+
+/** Tool arguments safe to log: the initial password is a credential. */
+function redactPassword(args: Record<string, unknown>): Record<string, unknown> {
+  return args.password === undefined ? args : { ...args, password: '(redacted)' };
+}
+
+/**
+ * Returns error metadata to log for a tool failure. Returns `undefined` for
+ * `cipp_list_message_trace`. For `cipp_create_user`, returns only the numeric
+ * error `code`, or `undefined` if there is none. For these two tools, the result
+ * deliberately excludes PII, passwords and caller-supplied identifiers. All other
+ * tools return `fallback` unchanged (the original error by default).
+ */
+export function toolErrorLogMetadata(name: string, error: unknown, fallback: unknown = error) {
+  if (name === 'cipp_list_message_trace') return undefined;
+  if (name === 'cipp_create_user') {
+    return error && typeof error === 'object' && 'code' in error && typeof error.code === 'number'
+      ? { code: error.code } : undefined;
+  }
+  return fallback;
 }
 
 export class CippToolHandler {
@@ -53,7 +74,10 @@ export class CippToolHandler {
 
   async handleToolCall(name: string, args: Record<string, unknown>): Promise<McpToolResult> {
     const isMessageTrace = name === 'cipp_list_message_trace';
-    this.logger.debug(`Dispatching tool call: ${name}`, isMessageTrace ? messageTraceLogMetadata(args) : { args });
+    this.logger.debug(`Dispatching tool call: ${name}`,
+      name === 'cipp_create_user' ? { argKeys: Object.keys(args) } :
+        isMessageTrace ? messageTraceLogMetadata(args) : { args: redactPassword(args) }
+    );
 
     try {
       let result: unknown;
@@ -98,28 +122,36 @@ export class CippToolHandler {
             jobTitle,
             department,
             country,
-          } = args as {
+            ...onboarding
+          } = args as unknown as {
             tenantFilter: string;
             displayName: string;
             userPrincipalName: string;
-            password: string;
+            password?: string;
             givenName?: string;
             surname?: string;
             jobTitle?: string;
             department?: string;
             country?: string;
-          };
+          } & OnboardingOptions;
           const userData: Record<string, unknown> = {
             displayName,
             userPrincipalName,
-            password,
           };
+          if (password !== undefined) userData.password = password;
           if (givenName !== undefined) userData.givenName = givenName;
           if (surname !== undefined) userData.surname = surname;
           if (jobTitle !== undefined) userData.jobTitle = jobTitle;
           if (department !== undefined) userData.department = department;
           if (country !== undefined) userData.country = country;
-          result = await this.cippService.createUser(tenantFilter, userData);
+          // The service reads only the onboarding options it knows.
+          result = await this.cippService.createUser(tenantFilter, userData, onboarding);
+          break;
+        }
+
+        case 'cipp_list_user_templates': {
+          const { tenantFilter } = args as { tenantFilter: string };
+          result = await this.cippService.listUserTemplates(tenantFilter);
           break;
         }
 
@@ -596,7 +628,7 @@ export class CippToolHandler {
         throw error;
       }
       const message = error instanceof Error ? error.message : String(error);
-      this.logger.error(`Tool call failed: ${name}`, isMessageTrace ? undefined : { error: message });
+      this.logger.error(`Tool call failed: ${name}`, toolErrorLogMetadata(name, error, { error: message }));
       throw new McpError(ErrorCode.InternalError, `Tool ${name} failed: ${message}`);
     }
   }
