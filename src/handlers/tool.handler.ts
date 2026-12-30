@@ -34,6 +34,13 @@ function redactPassword(args: Record<string, unknown>): Record<string, unknown> 
   return args.password === undefined ? args : { ...args, password: '(redacted)' };
 }
 
+/**
+ * Returns error metadata to log for a tool failure. Returns `undefined` for
+ * `cipp_list_message_trace`. For `cipp_create_user`, returns only the numeric
+ * error `code`, or `undefined` if there is none. For these two tools, the result
+ * deliberately excludes PII, passwords and caller-supplied identifiers. All other
+ * tools return `fallback` unchanged (the original error by default).
+ */
 export function toolErrorLogMetadata(name: string, error: unknown, fallback: unknown = error) {
   if (name === 'cipp_list_message_trace') return undefined;
   if (name === 'cipp_create_user') {
